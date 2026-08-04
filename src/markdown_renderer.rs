@@ -9,7 +9,7 @@ use crate::table_support::{
     column_spec::spans_to_text, compute_column_stats, derive_column_specs, ColumnPolicy,
     ColumnSpec, ColumnStat, TableColumnContext, TableMetrics, WidthChange,
 };
-use crate::window_state::MermaidTheme;
+use crate::window_state::{MermaidTheme, Theme};
 use crate::ThemeColors;
 use crate::{emoji_assets, emoji_catalog};
 use anyhow::Result;
@@ -193,6 +193,21 @@ struct LinkRange {
 }
 
 const TABLE_LAYOUT_CACHE_CAPACITY: usize = 512;
+/// Columns a tab occupies when measuring a code block's natural width.
+const CODE_TAB_COLUMNS: usize = 4;
+/// Frame border plus both inner margins around code block text, in points.
+const CODE_BLOCK_CHROME_WIDTH: f32 = 18.0;
+/// Width an emoji glyph occupies relative to the surrounding font size.
+/// Mirrors the `size * 1.2` used when the emoji texture is added.
+const EMOJI_WIDTH_FACTOR: f32 = 1.2;
+/// Marker column plus indent in front of a list item, in points.
+/// Mirrors the `indent_px` used by `render_list`.
+const LIST_INDENT_WIDTH: f32 = 18.0;
+/// Blockquote frame border plus both inner margins, in points.
+const QUOTE_CHROME_WIDTH: f32 = 32.0;
+/// Extra left inset each nesting level of a blockquote adds.
+/// Mirrors the accent bar width plus gap used by the Quote arm.
+const QUOTE_BAR_STEP_WIDTH: f32 = 9.0;
 const COLUMN_STATS_SAMPLE_ROWS: usize = 128;
 const PIPE_SENTINEL: char = '\u{1F}';
 const IMAGE_TEXTURE_CACHE_CAPACITY: usize = 256;
@@ -772,8 +787,20 @@ pub struct MarkdownRenderer {
     /// (used for Ctrl+A "select all" visual feedback).
     select_all_highlight: Cell<bool>,
     /// Current theme mode — true for dark, false for light.
-    /// Used by syntect highlighting at parse time.
+    /// Kept as `theme.is_dark()`; retained because several call sites only need the bool.
     dark_mode: bool,
+    /// Currently selected application theme.
+    /// Used by syntect highlighting at parse time and by the inline-span palette lookups,
+    /// which run without a `Ui` in scope and so cannot use `ThemeColors::from_ui`.
+    theme: Theme,
+    /// When true, paragraph and header text is centered line by line rather than
+    /// flowed flush-left. See `render_centered_spans` for why this needs a different
+    /// rendering path than the default one.
+    center_text: Cell<bool>,
+    /// True while rendering blocks nested inside another block (a quote's contents, a
+    /// list item's contents). Block centering is top-level only: a centered box inside an
+    /// already-centered box compounds the indent and reads as ragged.
+    nested_block: Cell<bool>,
     /// Last observed viewport height (pixels).  Updated each frame during
     /// viewport distance calculation in `render_to_ui`.  Used by
     /// `get_or_load_image_texture` to decide the reload zone for degraded
@@ -934,6 +961,30 @@ impl MarkdownRenderer {
         strong_override: bool,
         halign: Align,
     ) -> LayoutJobBuild {
+        self.build_layout_job_sized(
+            style,
+            spans,
+            wrap_width,
+            strong_override,
+            halign,
+            self.font_sizes.body,
+        )
+    }
+
+    /// Same as `build_layout_job`, but lays the text out at an explicit font size.
+    ///
+    /// Headers need this: they are rendered through the same galley path as body text
+    /// when centering is on, but at their own heading size.
+    #[allow(clippy::too_many_arguments)]
+    fn build_layout_job_sized(
+        &self,
+        style: &egui::Style,
+        spans: &[InlineSpan],
+        wrap_width: f32,
+        strong_override: bool,
+        halign: Align,
+        font_size: f32,
+    ) -> LayoutJobBuild {
         let mut job = LayoutJob {
             wrap: TextWrapping {
                 max_width: wrap_width.max(1.0),
@@ -962,7 +1013,7 @@ impl MarkdownRenderer {
                         self.append_code_span(style, &mut job, &mut plain_text, code);
                 }
                 InlineSpan::Link { text, url } => {
-                    let tc = ThemeColors::current(style.visuals.dark_mode);
+                    let tc = ThemeColors::for_theme(self.theme);
                     let inline_style = InlineStyle {
                         strong: strong_override,
                         color: Some(if Self::is_external_url(url) {
@@ -980,7 +1031,7 @@ impl MarkdownRenderer {
                         &mut job,
                         &mut plain_text,
                         &normalized,
-                        self.font_sizes.body,
+                        font_size,
                         inline_style,
                         highlight.as_deref(),
                     );
@@ -994,7 +1045,7 @@ impl MarkdownRenderer {
                     }
                 }
                 InlineSpan::Strong(text) => {
-                    job_char_offset += self.append_plain_span(
+                    job_char_offset += self.append_plain_span_sized(
                         style,
                         &mut job,
                         &mut plain_text,
@@ -1004,10 +1055,11 @@ impl MarkdownRenderer {
                             ..Default::default()
                         },
                         highlight.as_deref(),
+                        font_size,
                     );
                 }
                 InlineSpan::Emphasis(text) => {
-                    job_char_offset += self.append_plain_span(
+                    job_char_offset += self.append_plain_span_sized(
                         style,
                         &mut job,
                         &mut plain_text,
@@ -1018,10 +1070,11 @@ impl MarkdownRenderer {
                             ..Default::default()
                         },
                         highlight.as_deref(),
+                        font_size,
                     );
                 }
                 InlineSpan::Strikethrough(text) => {
-                    job_char_offset += self.append_plain_span(
+                    job_char_offset += self.append_plain_span_sized(
                         style,
                         &mut job,
                         &mut plain_text,
@@ -1032,10 +1085,11 @@ impl MarkdownRenderer {
                             ..Default::default()
                         },
                         highlight.as_deref(),
+                        font_size,
                     );
                 }
                 InlineSpan::Text(text) => {
-                    job_char_offset += self.append_plain_span(
+                    job_char_offset += self.append_plain_span_sized(
                         style,
                         &mut job,
                         &mut plain_text,
@@ -1045,6 +1099,7 @@ impl MarkdownRenderer {
                             ..Default::default()
                         },
                         highlight.as_deref(),
+                        font_size,
                     );
                 }
             }
@@ -1057,7 +1112,9 @@ impl MarkdownRenderer {
         }
     }
 
-    fn append_plain_span(
+    /// Append one non-code inline span to a layout job at an explicit font size.
+    #[allow(clippy::too_many_arguments)]
+    fn append_plain_span_sized(
         &self,
         style: &egui::Style,
         job: &mut LayoutJob,
@@ -1065,6 +1122,7 @@ impl MarkdownRenderer {
         text: &str,
         inline_style: InlineStyle,
         highlight: Option<&str>,
+        font_size: f32,
     ) -> usize {
         if text.is_empty() {
             return 0;
@@ -1077,7 +1135,7 @@ impl MarkdownRenderer {
             job,
             plain_text,
             &normalized,
-            self.font_sizes.body,
+            font_size,
             inline_style,
             highlight,
         )
@@ -1094,7 +1152,7 @@ impl MarkdownRenderer {
             return 0;
         }
         plain_text.push_str(code);
-        let tc = ThemeColors::current(style.visuals.dark_mode);
+        let tc = ThemeColors::for_theme(self.theme);
         let (bg, fg) = (tc.inline_code_bg, tc.inline_code_fg);
         let rich = RichText::new(code.to_string())
             .size(self.font_sizes.code)
@@ -1191,13 +1249,29 @@ impl MarkdownRenderer {
             select_all_highlight: Cell::new(false),
             allow_remote_images: Cell::new(false),
             dark_mode: true,
+            theme: Theme::Dark,
+            center_text: Cell::new(false),
+            nested_block: Cell::new(false),
             last_viewport_height: Cell::new(0.0),
         }
     }
 
     /// Switch between dark and light theme for syntect highlighting.
+    ///
+    /// Selects the matching built-in theme; use `set_theme` to pick a specific one.
     pub fn set_dark_mode(&mut self, dark: bool) {
-        self.dark_mode = dark;
+        self.set_theme(Theme::from_dark_mode(dark));
+    }
+
+    /// Select the application theme used for syntax highlighting and inline colors.
+    pub fn set_theme(&mut self, theme: Theme) {
+        self.theme = theme;
+        self.dark_mode = theme.is_dark();
+    }
+
+    /// Center paragraph and header text line by line instead of flowing it flush-left.
+    pub fn set_center_text(&self, center: bool) {
+        self.center_text.set(center);
     }
 
     /// Set the resolved Mermaid theme (should be pre-resolved, not Auto).
@@ -2880,7 +2954,25 @@ impl MarkdownRenderer {
     fn render_element_body(&self, ui: &mut egui::Ui, element: &MarkdownElement) {
         match element {
             MarkdownElement::Paragraph(spans) => {
-                self.render_inline_spans(ui, spans);
+                if self.center_text.get() && self.spans_are_galley_safe(spans) {
+                    // Response is unused here; paragraphs have no click behavior of their
+                    // own, links are handled inside render_centered_spans.
+                    let _ = self.render_centered_spans(ui, spans, self.font_sizes.body, false);
+                } else if self.center_text.get() {
+                    // Emoji keep the widget path, but the row can still be centered when
+                    // its natural width is measurable and fits on one line.
+                    let natural = self.natural_span_width(ui, spans, self.font_sizes.body);
+                    match natural {
+                        Some(width) if width < ui.available_width() => {
+                            self.centered_block(ui, width, |ui| {
+                                self.render_inline_spans(ui, spans);
+                            });
+                        }
+                        _ => self.render_inline_spans(ui, spans),
+                    }
+                } else {
+                    self.render_inline_spans(ui, spans);
+                }
                 ui.add_space(4.0);
             }
             MarkdownElement::Quote { depth, blocks } => {
@@ -2889,11 +2981,22 @@ impl MarkdownRenderer {
                 let bar_gap = 6.0;
                 let left_pad = 10.0 + (*depth as f32) * (bar_width + bar_gap);
                 // Substack-like styling: themed block with orange accent bars
-                let tc = ThemeColors::current(ui.visuals().dark_mode);
+                let tc = ThemeColors::from_ui(ui);
 
-                let resp = egui::Frame::none()
+                // Centered mode moves the quote box; its text keeps the alignment it would
+                // have had inside the box.
+                let quote_width = if self.block_centering_enabled() {
+                    self.natural_block_width(ui, element)
+                        .filter(|width| *width < ui.available_width())
+                        .unwrap_or_else(|| ui.available_width())
+                } else {
+                    ui.available_width()
+                };
+
+                let resp = self.centered_block(ui, quote_width, |ui| {
+                    egui::Frame::none()
                     .fill(tc.blockquote_bg)
-                    .stroke(Stroke::new(1.0, tc.blockquote_border))
+                    .stroke(Stroke::new(1.0_f32, tc.blockquote_border))
                     .rounding(egui::Rounding::same(6.0))
                     .inner_margin(egui::Margin {
                         left: left_pad,
@@ -2904,11 +3007,14 @@ impl MarkdownRenderer {
                     .show(ui, |ui| {
                         let prev_override = ui.style().visuals.override_text_color;
                         ui.style_mut().visuals.override_text_color = Some(tc.blockquote_text);
-                        for block in blocks {
-                            self.render_element_body(ui, block);
-                        }
+                        self.with_nested_block(|| {
+                            for block in blocks {
+                                self.render_element_body(ui, block);
+                            }
+                        });
                         ui.style_mut().visuals.override_text_color = prev_override;
-                    });
+                    })
+                });
 
                 // Draw vertical orange quote bars on the left of the frame
                 let rect = resp.response.rect;
@@ -2927,28 +3033,24 @@ impl MarkdownRenderer {
                 ui.add_space(6.0);
             }
             MarkdownElement::Header { level, spans, id } => {
-                let font_size = match level {
-                    1 => self.font_sizes.h1,
-                    2 => self.font_sizes.h2,
-                    3 => self.font_sizes.h3,
-                    4 => self.font_sizes.h4,
-                    5 => self.font_sizes.h5,
-                    6 => self.font_sizes.h6,
-                    _ => self.font_sizes.body,
-                };
+                let font_size = self.header_font_size(*level);
 
                 ui.add_space(8.0);
-                let resp = ui.horizontal_wrapped(|ui| {
-                    // Avoid artificial gaps between header fragments
-                    ui.spacing_mut().item_spacing.x = 0.0;
-                    for span in spans {
-                        self.render_inline_span(ui, span, Some(font_size), Some(true));
-                    }
-                });
+                let header_rect = if self.center_text.get() && self.spans_are_galley_safe(spans) {
+                    self.render_centered_spans(ui, spans, font_size, true).rect
+                } else {
+                    ui.horizontal_wrapped(|ui| {
+                        // Avoid artificial gaps between header fragments
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        for span in spans {
+                            self.render_inline_span(ui, span, Some(font_size), Some(true));
+                        }
+                    })
+                    .response
+                    .rect
+                };
                 // Record the header rect for in-document navigation
-                self.header_rects
-                    .borrow_mut()
-                    .insert(id.clone(), resp.response.rect);
+                self.header_rects.borrow_mut().insert(id.clone(), header_rect);
                 ui.add_space(6.0);
             }
             MarkdownElement::CodeBlock {
@@ -2959,6 +3061,10 @@ impl MarkdownRenderer {
                 self.render_code_block(ui, language.as_deref(), text, highlighted.as_ref());
             }
             MarkdownElement::List { ordered, items } => {
+                // Lists are never centered, even in centered mode. A list's shape is carried
+                // by its markers and indentation, and a table of contents is the worst case:
+                // centering the box leaves every entry floating away from the left edge the
+                // eye uses to scan it.
                 self.render_list(ui, *ordered, items);
             }
             MarkdownElement::HorizontalRule => {
@@ -3116,7 +3222,7 @@ impl MarkdownRenderer {
                 // inline code matches the surrounding text; fall back to the
                 // dedicated code size for body text.
                 ui.spacing_mut().item_spacing.x = 0.0;
-                let tc = ThemeColors::current(ui.visuals().dark_mode);
+                let tc = ThemeColors::from_ui(ui);
                 let (bg, fg) = (tc.inline_code_bg, tc.inline_code_fg);
                 let code_size = font_size.unwrap_or(self.font_sizes.code);
                 let response = ui.add(
@@ -3169,7 +3275,7 @@ impl MarkdownRenderer {
             }
             InlineSpan::Link { text, url } => {
                 let fixed_text = self.fix_unicode_chars(text);
-                let tc = ThemeColors::current(ui.visuals().dark_mode);
+                let tc = ThemeColors::from_ui(ui);
                 let color = if Self::is_external_url(url) {
                     tc.link
                 } else {
@@ -3244,7 +3350,7 @@ impl MarkdownRenderer {
                             }
                             // Subtle caption below image
                             ui.add_space(2.0);
-                            let tc = ThemeColors::current(ui.visuals().dark_mode);
+                            let tc = ThemeColors::from_ui(ui);
                             ui.label(
                                 RichText::new(t.clone())
                                     .size(self.font_sizes.body - 2.0)
@@ -3255,10 +3361,10 @@ impl MarkdownRenderer {
                     ui.add_space(6.0);
                 } else {
                     // Placeholder with alt and error info
-                    let tc = ThemeColors::current(ui.visuals().dark_mode);
+                    let tc = ThemeColors::from_ui(ui);
                     let placeholder_resp = egui::Frame::none()
                         .fill(tc.code_bg)
-                        .stroke(Stroke::new(1.0, tc.code_border))
+                        .stroke(Stroke::new(1.0_f32, tc.code_border))
                         .inner_margin(8.0)
                         .show(ui, |ui| {
                             // Note: data URIs bypass image_pending (decoded synchronously),
@@ -4178,7 +4284,11 @@ impl MarkdownRenderer {
                 ui.horizontal(|ui| {
                     ui.add_space(indent_px);
                     ui.vertical(|ui| {
-                        self.render_element_body(ui, block);
+                        // Blocks inside a list item keep the item's left edge; centering
+                        // them individually would stagger them against their own markers.
+                        self.with_nested_block(|| {
+                            self.render_element_body(ui, block);
+                        });
                     });
                 });
             }
@@ -4196,33 +4306,52 @@ impl MarkdownRenderer {
     ) {
         ui.add_space(8.0);
 
-        // Special handling for Mermaid diagrams
+        // Special handling for diagrams. These return early, so any centering has to happen
+        // here rather than at the code-block frame below.
+        //
+        // `vertical_centered` is enough for them: a rendered diagram is an Image sized to
+        // its own texture, and only grows to the full width when it has to be scaled down
+        // to fit — so it is exactly the kind of child egui's centered layout can place.
         if let Some(lang) = language {
             if lang.eq_ignore_ascii_case("mermaid") {
-                let _ = self.render_mermaid_block(ui, code);
+                self.centered_diagram(ui, |renderer, ui| {
+                    let _ = renderer.render_mermaid_block(ui, code);
+                });
                 ui.add_space(8.0);
                 return;
             }
 
             #[cfg(feature = "pikchr")]
             if lang.eq_ignore_ascii_case("pikchr") {
-                let _ = self.render_pikchr_block(ui, code);
+                self.centered_diagram(ui, |renderer, ui| {
+                    let _ = renderer.render_pikchr_block(ui, code);
+                });
                 ui.add_space(8.0);
                 return;
             }
 
             #[cfg(feature = "d2")]
             if lang.eq_ignore_ascii_case("d2") {
-                let _ = self.render_d2_block(ui, code);
+                self.centered_diagram(ui, |renderer, ui| {
+                    let _ = renderer.render_d2_block(ui, code);
+                });
                 ui.add_space(8.0);
                 return;
             }
         }
 
-        let tc = ThemeColors::current(ui.visuals().dark_mode);
-        let frame_response = egui::Frame::none()
+        let tc = ThemeColors::from_ui(ui);
+        // Centered mode puts the box in the middle of the page. The code inside keeps its
+        // left alignment — centering it line by line would destroy indentation.
+        let block_width = if self.block_centering_enabled() {
+            self.code_block_width(ui, language, code)
+        } else {
+            ui.available_width()
+        };
+        let frame_response = self.centered_block(ui, block_width, |ui| {
+            egui::Frame::none()
             .fill(tc.code_bg)
-            .stroke(Stroke::new(1.0, tc.code_border))
+            .stroke(Stroke::new(1.0_f32, tc.code_border))
             .inner_margin(8.0)
             .show(ui, |ui| {
                 ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
@@ -4288,7 +4417,7 @@ impl MarkdownRenderer {
                         }
                     } else {
                         // Fallback: render as plain text (no highlighting available)
-                        let tc = ThemeColors::current(ui.visuals().dark_mode);
+                        let tc = ThemeColors::from_ui(ui);
                         ui.label(
                             RichText::new(code)
                                 .size(self.font_sizes.code)
@@ -4297,7 +4426,8 @@ impl MarkdownRenderer {
                         );
                     }
                 });
-            });
+            })
+        });
 
         // Add context menu for code blocks
         #[cfg(test)]
@@ -5073,7 +5203,15 @@ impl MarkdownRenderer {
                     render_table(ui, plan.content_width);
                 });
         } else if plan.content_fits {
-            render_table(ui, plan.effective_width);
+            // The table is narrower than the viewport, so it is the one case where there
+            // is room to center it. The other two branches already fill the width.
+            if self.block_centering_enabled() {
+                self.centered_block(ui, plan.effective_width, |ui| {
+                    render_table(ui, plan.effective_width);
+                });
+            } else {
+                render_table(ui, plan.effective_width);
+            }
         } else {
             render_table(ui, plan.viewport_width);
         }
@@ -5494,7 +5632,7 @@ impl MarkdownRenderer {
             .bg_stroke
             .color
             .gamma_multiply(0.9);
-        let separator_stroke = Stroke::new(1.0, separator_color);
+        let separator_stroke = Stroke::new(1.0_f32, separator_color);
         let border_stroke = visuals.window_stroke();
         // Expand border rect by half the column/row spacing to match the visual
         // extent of egui's striped row backgrounds (which expand by
@@ -5600,6 +5738,268 @@ impl MarkdownRenderer {
             },
         );
         inner.response.rect.height().max(fallback_height)
+    }
+
+    /// True when a block-level box may be centered right now.
+    ///
+    /// Requires centering to be on *and* the block to be at the top level of the document.
+    fn block_centering_enabled(&self) -> bool {
+        self.center_text.get() && !self.nested_block.get()
+    }
+
+    /// Run `body` with nested-block rendering marked, restoring the previous state after.
+    ///
+    /// Used by the containers — quotes and list items — so the blocks they render inside
+    /// themselves do not each get centered again.
+    fn with_nested_block<R>(&self, body: impl FnOnce() -> R) -> R {
+        let previous = self.nested_block.replace(true);
+        let result = body();
+        self.nested_block.set(previous);
+        result
+    }
+
+    /// Render `content` in a column `width` wide, centered in the space available.
+    ///
+    /// Used for blocks whose text must stay left-aligned internally — code, tables — but
+    /// whose box should sit in the middle of the page when centering is on. Falls through
+    /// to rendering in place when there is no room to pad.
+    fn centered_block<R>(
+        &self,
+        ui: &mut egui::Ui,
+        width: f32,
+        content: impl FnOnce(&mut egui::Ui) -> R,
+    ) -> R {
+        let available = ui.available_width();
+        let width = width.clamp(1.0, available);
+        let side_pad = (available - width) * 0.5;
+        if side_pad <= 0.5 {
+            return content(ui);
+        }
+        ui.horizontal(|ui| {
+            // The layout's own x spacing would otherwise be added on top of the padding.
+            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.add_space(side_pad);
+            ui.vertical(|ui| {
+                ui.set_max_width(width);
+                content(ui)
+            })
+            .inner
+        })
+        .inner
+    }
+
+    /// Render a diagram block, centered when centering is on.
+    ///
+    /// Takes the renderer back as an argument rather than capturing `self`, so the closure
+    /// does not hold a borrow across `ui.vertical_centered`.
+    fn centered_diagram(&self, ui: &mut egui::Ui, draw: impl FnOnce(&Self, &mut egui::Ui)) {
+        if self.block_centering_enabled() {
+            ui.vertical_centered(|ui| draw(self, ui));
+        } else {
+            draw(self, ui);
+        }
+    }
+
+    /// Width a code block needs to show its longest line without wrapping.
+    ///
+    /// Code is monospace, so one glyph advance times the longest line is exact rather than
+    /// an estimate, and it costs one font query instead of laying every line out.
+    fn code_block_width(&self, ui: &egui::Ui, language: Option<&str>, code: &str) -> f32 {
+        let font = egui::FontId::monospace(self.font_sizes.code);
+        let advance = ui.fonts(|f| f.glyph_width(&font, 'M'));
+
+        let mut max_columns = 0usize;
+        for line in code.lines() {
+            let mut columns = 0usize;
+            for ch in line.chars() {
+                // Tabs are rendered as whitespace runs; count one tab stop.
+                if ch == '\t' {
+                    columns += CODE_TAB_COLUMNS;
+                } else {
+                    columns += 1;
+                }
+            }
+            if columns > max_columns {
+                max_columns = columns;
+            }
+        }
+        if let Some(lang) = language {
+            max_columns = max_columns.max(lang.chars().count());
+        }
+
+        max_columns as f32 * advance + CODE_BLOCK_CHROME_WIDTH
+    }
+
+    /// Width of one text run, measured without wrapping.
+    fn measure_run(&self, ui: &egui::Ui, text: &str, font_size: f32, monospace: bool) -> f32 {
+        if text.is_empty() {
+            return 0.0;
+        }
+        let font = if monospace {
+            egui::FontId::monospace(font_size)
+        } else {
+            egui::FontId::proportional(font_size)
+        };
+        ui.fonts(|f| {
+            f.layout_no_wrap(text.to_string(), font, Color32::WHITE)
+                .size()
+                .x
+        })
+    }
+
+    /// Natural single-line width of `spans`, or `None` when it cannot be known.
+    ///
+    /// Used to center paragraphs that must keep the widget path — ones containing emoji,
+    /// which are drawn from textures. Returns `None` for inline images, whose size is only
+    /// known once the image has loaded; those paragraphs stay left-aligned rather than
+    /// being centered against a width that would be wrong on the first frame.
+    fn natural_span_width(&self, ui: &egui::Ui, spans: &[InlineSpan], font_size: f32) -> Option<f32> {
+        let mut width = 0.0;
+        for span in spans {
+            let (text, monospace) = match span {
+                InlineSpan::Image { .. } => return None,
+                InlineSpan::Code(t) => (t, true),
+                InlineSpan::Text(t)
+                | InlineSpan::Strong(t)
+                | InlineSpan::Emphasis(t)
+                | InlineSpan::Strikethrough(t) => (t, false),
+                InlineSpan::Link { text, .. } => (text, false),
+            };
+
+            let expanded = Self::expand_shortcodes(text);
+            let mut buffer = String::new();
+            for grapheme in expanded.graphemes(true) {
+                if self.emoji_key_for_grapheme(grapheme).is_some() {
+                    width += self.measure_run(ui, &buffer, font_size, monospace);
+                    buffer.clear();
+                    width += font_size * EMOJI_WIDTH_FACTOR;
+                } else {
+                    buffer.push_str(grapheme);
+                }
+            }
+            width += self.measure_run(ui, &buffer, font_size, monospace);
+        }
+        Some(width)
+    }
+
+    /// Natural single-line width of a whole block element, or `None` when it cannot be known.
+    ///
+    /// Used to center lists and blockquotes: both must keep their internal left alignment,
+    /// so the only thing to center is the box, and that needs the box's own width. Returns
+    /// `None` as soon as any part of the block is unmeasurable (an inline image, a table),
+    /// which makes the caller leave the block full width rather than guess.
+    fn natural_block_width(&self, ui: &egui::Ui, element: &MarkdownElement) -> Option<f32> {
+        match element {
+            MarkdownElement::Paragraph(spans) => {
+                self.natural_span_width(ui, spans, self.font_sizes.body)
+            }
+            MarkdownElement::Header { level, spans, .. } => {
+                let font_size = self.header_font_size(*level);
+                self.natural_span_width(ui, spans, font_size)
+            }
+            MarkdownElement::CodeBlock { language, text, .. } => {
+                Some(self.code_block_width(ui, language.as_deref(), text))
+            }
+            MarkdownElement::List { items, .. } => {
+                let mut widest: f32 = 0.0;
+                for item in items {
+                    for block in &item.blocks {
+                        let block_width = self.natural_block_width(ui, block)?;
+                        widest = widest.max(block_width + LIST_INDENT_WIDTH);
+                    }
+                }
+                Some(widest)
+            }
+            MarkdownElement::Quote { depth, blocks } => {
+                let mut widest: f32 = 0.0;
+                for block in blocks {
+                    widest = widest.max(self.natural_block_width(ui, block)?);
+                }
+                let bar_indent = (*depth as f32) * QUOTE_BAR_STEP_WIDTH;
+                Some(widest + QUOTE_CHROME_WIDTH + bar_indent)
+            }
+            // Tables size themselves from their column plan; rules are meant to span.
+            MarkdownElement::Table { .. } | MarkdownElement::HorizontalRule => None,
+        }
+    }
+
+    /// Font size for a header level. Shared by rendering and width measurement so the two
+    /// cannot disagree about how big a heading is.
+    fn header_font_size(&self, level: u8) -> f32 {
+        match level {
+            1 => self.font_sizes.h1,
+            2 => self.font_sizes.h2,
+            3 => self.font_sizes.h3,
+            4 => self.font_sizes.h4,
+            5 => self.font_sizes.h5,
+            6 => self.font_sizes.h6,
+            _ => self.font_sizes.body,
+        }
+    }
+
+    /// True when `spans` can be laid out as a single galley without losing anything.
+    ///
+    /// The galley path draws text only. Inline images are separate widgets, and emoji are
+    /// drawn from Twemoji textures rather than from the font, so a paragraph containing
+    /// either must keep the default flush-left widget flow.
+    fn spans_are_galley_safe(&self, spans: &[InlineSpan]) -> bool {
+        for span in spans {
+            let text = match span {
+                InlineSpan::Image { .. } => return false,
+                InlineSpan::Text(t)
+                | InlineSpan::Strong(t)
+                | InlineSpan::Emphasis(t)
+                | InlineSpan::Strikethrough(t)
+                | InlineSpan::Code(t) => t,
+                InlineSpan::Link { text, .. } => text,
+            };
+            let expanded = Self::expand_shortcodes(text);
+            for grapheme in expanded.graphemes(true) {
+                if self.emoji_key_for_grapheme(grapheme).is_some() {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Render spans as one centered galley, every wrapped line centered independently.
+    ///
+    /// This exists because egui's `horizontal_wrapped` — what the default path uses — lays
+    /// each inline fragment out as its own widget and always starts a wrapped row at the
+    /// left edge. There is no way to center those rows. Laying the whole run out as a
+    /// single `LayoutJob` with `halign: Center` is what makes per-line centering possible;
+    /// links keep working because `link_at_pointer` hit-tests character ranges in the galley.
+    fn render_centered_spans(
+        &self,
+        ui: &mut egui::Ui,
+        spans: &[InlineSpan],
+        font_size: f32,
+        strong: bool,
+    ) -> egui::Response {
+        let width = ui.available_width().max(1.0);
+        let style = ui.style().clone();
+        let build =
+            self.build_layout_job_sized(&style, spans, width, strong, Align::Center, font_size);
+
+        let galley = ui.fonts(|f| f.layout_job(build.job.clone()));
+        let height = galley.size().y;
+        let (rect, mut response) =
+            ui.allocate_exact_size(Vec2::new(width, height), egui::Sense::click());
+        let text_color = ui.visuals().text_color();
+        let text_origin = Self::aligned_text_origin(rect, &galley, Align::Center);
+        ui.painter_at(rect)
+            .galley(text_origin, galley.clone(), text_color);
+
+        if let Some(link) = self.link_at_pointer(&response, &galley, &build, text_origin) {
+            ui.output_mut(|o| o.cursor_icon = egui::CursorIcon::PointingHand);
+            response = response.on_hover_text(link.url.clone());
+            if response.clicked() {
+                self.trigger_link(&link.url);
+            }
+        }
+
+        response
     }
 
     fn paint_table_text_job(
@@ -6496,7 +6896,7 @@ impl MarkdownRenderer {
             .find_syntax_for_language(lang)
             .or_else(|| self.syntax_set.find_syntax_by_first_line(code))?;
 
-        let theme = &self.theme_set.themes[ThemeColors::syntect_theme(self.dark_mode)];
+        let theme = &self.theme_set.themes[ThemeColors::syntect_theme(self.theme)];
         let mut highlighter = HighlightLines::new(syntax, theme);
         let mut highlighted_lines = Vec::new();
 
@@ -9529,13 +9929,14 @@ mod tests {
         let mut plain_text = String::new();
 
         assert_eq!(
-            renderer.append_plain_span(
+            renderer.append_plain_span_sized(
                 &style,
                 &mut job,
                 &mut plain_text,
                 "",
                 InlineStyle::default(),
-                None
+                None,
+                renderer.font_sizes.body
             ),
             0
         );
@@ -15399,7 +15800,310 @@ contexts:
         assert!(renderer.dark_mode);
         renderer.set_dark_mode(false);
         assert!(!renderer.dark_mode);
+        assert_eq!(renderer.theme, Theme::Light);
         renderer.set_dark_mode(true);
+        assert!(renderer.dark_mode);
+        assert_eq!(renderer.theme, Theme::Dark);
+    }
+
+    #[test]
+    fn test_set_center_text_toggles_flag() {
+        let renderer = MarkdownRenderer::new();
+        assert!(!renderer.center_text.get(), "default is off");
+        renderer.set_center_text(true);
+        assert!(renderer.center_text.get());
+        renderer.set_center_text(false);
+        assert!(!renderer.center_text.get());
+    }
+
+    #[test]
+    fn test_spans_are_galley_safe_accepts_plain_text() {
+        let renderer = MarkdownRenderer::new();
+        let spans = vec![
+            InlineSpan::Text("hello ".to_string()),
+            InlineSpan::Strong("world".to_string()),
+            InlineSpan::Link {
+                text: "link".to_string(),
+                url: "https://example.com".to_string(),
+            },
+            InlineSpan::Code("code".to_string()),
+        ];
+        assert!(renderer.spans_are_galley_safe(&spans));
+    }
+
+    #[test]
+    fn test_spans_are_galley_safe_rejects_inline_image() {
+        let renderer = MarkdownRenderer::new();
+        // Inline images are separate widgets; the galley path would silently drop them.
+        let spans = vec![
+            InlineSpan::Text("before".to_string()),
+            InlineSpan::Image {
+                src: "pic.png".to_string(),
+                alt: "pic".to_string(),
+                title: None,
+            },
+        ];
+        assert!(!renderer.spans_are_galley_safe(&spans));
+    }
+
+    #[test]
+    fn test_spans_are_galley_safe_rejects_emoji() {
+        let renderer = MarkdownRenderer::new();
+        // Emoji come from Twemoji textures, not the font, so they must keep the widget path.
+        let spans = vec![InlineSpan::Text("ship it 🚀".to_string())];
+        assert!(!renderer.spans_are_galley_safe(&spans));
+    }
+
+    #[test]
+    fn test_spans_are_galley_safe_rejects_emoji_shortcode() {
+        let renderer = MarkdownRenderer::new();
+        // Shortcodes expand to emoji before layout, so they must be caught too.
+        let spans = vec![InlineSpan::Text("ship it :rocket:".to_string())];
+        assert!(!renderer.spans_are_galley_safe(&spans));
+    }
+
+    #[test]
+    fn test_render_centered_spans_produces_centered_job() {
+        let renderer = MarkdownRenderer::new();
+        let style = egui::Style::default();
+        let spans = vec![InlineSpan::Text(
+            "a fairly long line of text that will wrap more than once".to_string(),
+        )];
+
+        let build =
+            renderer.build_layout_job_sized(&style, &spans, 120.0, false, Align::Center, 14.0);
+        assert_eq!(build.job.halign, Align::Center);
+        assert_eq!(build.job.wrap.max_width, 120.0);
+    }
+
+    #[test]
+    fn test_build_layout_job_sized_uses_requested_font_size() {
+        let renderer = MarkdownRenderer::new();
+        let style = egui::Style::default();
+        let spans = vec![InlineSpan::Text("heading".to_string())];
+
+        let build =
+            renderer.build_layout_job_sized(&style, &spans, 400.0, true, Align::Center, 32.0);
+        let sized = build
+            .job
+            .sections
+            .iter()
+            .any(|s| (s.format.font_id.size - 32.0).abs() < f32::EPSILON);
+        assert!(sized, "header size must reach the layout job sections");
+    }
+
+    #[test]
+    fn test_code_block_width_tracks_longest_line() {
+        let renderer = MarkdownRenderer::new();
+        let ctx = egui::Context::default();
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let short = renderer.code_block_width(ui, None, "ab\ncd\n");
+                let long = renderer.code_block_width(ui, None, "ab\ncdefghijklmnop\n");
+                assert!(long > short, "a longer line must need a wider block");
+
+                // A tab counts as a tab stop, not one column.
+                let tabbed = renderer.code_block_width(ui, None, "\tx");
+                let spaced = renderer.code_block_width(ui, None, "xx");
+                assert!(tabbed > spaced);
+
+                // The language label can be the widest thing in the block.
+                let labelled = renderer.code_block_width(ui, Some("typescript"), "x");
+                assert!(labelled > renderer.code_block_width(ui, None, "x"));
+            });
+        });
+    }
+
+    #[test]
+    fn test_natural_span_width_is_none_for_inline_images() {
+        let renderer = MarkdownRenderer::new();
+        let ctx = egui::Context::default();
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let spans = vec![InlineSpan::Image {
+                    src: "badge.png".to_string(),
+                    alt: "badge".to_string(),
+                    title: None,
+                }];
+                assert!(renderer.natural_span_width(ui, &spans, 14.0).is_none());
+            });
+        });
+    }
+
+    #[test]
+    fn test_natural_span_width_counts_text_and_emoji() {
+        let renderer = MarkdownRenderer::new();
+        let ctx = egui::Context::default();
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let text_only = renderer
+                    .natural_span_width(ui, &[InlineSpan::Text("hello".to_string())], 14.0)
+                    .expect("measurable");
+                let with_emoji = renderer
+                    .natural_span_width(ui, &[InlineSpan::Text("hello 🚀".to_string())], 14.0)
+                    .expect("measurable");
+                assert!(with_emoji > text_only, "emoji must add to the measured width");
+                assert!(text_only > 0.0);
+            });
+        });
+    }
+
+    #[test]
+    fn test_centered_block_falls_through_when_no_room() {
+        let renderer = MarkdownRenderer::new();
+        let ctx = egui::Context::default();
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                // Asking for more width than exists must still run the content exactly once.
+                let mut ran = 0;
+                renderer.centered_block(ui, 100_000.0, |_ui| ran += 1);
+                assert_eq!(ran, 1);
+            });
+        });
+    }
+
+    #[test]
+    fn test_render_centered_document_frame() {
+        let renderer = MarkdownRenderer::new();
+        renderer.set_center_text(true);
+        let elements = renderer
+            .parse("# Title\n\nA paragraph long enough to wrap across several lines when the available width is small.\n\n- list item\n")
+            .expect("parse");
+
+        let ctx = egui::Context::default();
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                renderer.render_to_ui(ui, &elements);
+            });
+        });
+
+        // The header rect must still be recorded, or anchor navigation breaks in this mode.
+        assert!(!renderer.header_rects.borrow().is_empty());
+    }
+
+    #[test]
+    fn test_block_centering_is_top_level_only() {
+        let renderer = MarkdownRenderer::new();
+        assert!(!renderer.block_centering_enabled(), "off by default");
+
+        renderer.set_center_text(true);
+        assert!(renderer.block_centering_enabled());
+
+        renderer.with_nested_block(|| {
+            assert!(
+                !renderer.block_centering_enabled(),
+                "nested blocks must not be centered again"
+            );
+            // Nesting further must stay suppressed.
+            renderer.with_nested_block(|| {
+                assert!(!renderer.block_centering_enabled());
+            });
+            assert!(!renderer.block_centering_enabled(), "inner restore is scoped");
+        });
+
+        assert!(
+            renderer.block_centering_enabled(),
+            "the flag must be restored after the nested body"
+        );
+    }
+
+    #[test]
+    fn test_natural_block_width_covers_lists_and_quotes() {
+        let renderer = MarkdownRenderer::new();
+        let ctx = egui::Context::default();
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let list = renderer.parse("- short\n- a much longer list item here\n").expect("parse");
+                let width = renderer
+                    .natural_block_width(ui, &list[0])
+                    .expect("a plain list is measurable");
+                // The widest item plus the marker indent sets the box width.
+                assert!(width > LIST_INDENT_WIDTH);
+
+                let quote = renderer.parse("> quoted text\n").expect("parse");
+                let quote_width = renderer
+                    .natural_block_width(ui, &quote[0])
+                    .expect("a plain quote is measurable");
+                assert!(quote_width > QUOTE_CHROME_WIDTH);
+            });
+        });
+    }
+
+    #[test]
+    fn test_natural_block_width_is_none_for_unmeasurable_blocks() {
+        let renderer = MarkdownRenderer::new();
+        let ctx = egui::Context::default();
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let table = renderer.parse("| a | b |\n|---|---|\n| 1 | 2 |\n").expect("parse");
+                assert!(renderer.natural_block_width(ui, &table[0]).is_none());
+
+                let rule = renderer.parse("---\n").expect("parse");
+                assert!(renderer.natural_block_width(ui, &rule[0]).is_none());
+
+                // One unmeasurable item makes the whole list unmeasurable, rather than
+                // producing a width that is wrong for that item.
+                let list = renderer.parse("- text\n- ![img](a.png)\n").expect("parse");
+                assert!(renderer.natural_block_width(ui, &list[0]).is_none());
+            });
+        });
+    }
+
+    #[test]
+    fn test_header_font_size_matches_levels() {
+        let renderer = MarkdownRenderer::new();
+        assert_eq!(renderer.header_font_size(1), renderer.font_sizes.h1);
+        assert_eq!(renderer.header_font_size(6), renderer.font_sizes.h6);
+        assert_eq!(renderer.header_font_size(9), renderer.font_sizes.body);
+    }
+
+    #[test]
+    fn test_render_centered_lists_quotes_and_diagrams() {
+        let renderer = MarkdownRenderer::new();
+        renderer.set_center_text(true);
+        // A bare renderer starts on MermaidTheme::Auto, which panics when rendered.
+        // The app resolves it against the active theme before rendering; do the same here.
+        renderer.set_mermaid_theme(MermaidTheme::Default);
+        let elements = renderer
+            .parse(
+                "- one\n- two\n\n> quoted\n\n```mermaid\ngraph TD; A-->B;\n```\n\n---\n",
+            )
+            .expect("parse");
+
+        let ctx = egui::Context::default();
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                renderer.render_to_ui(ui, &elements);
+            });
+        });
+    }
+
+    #[test]
+    fn test_render_centered_code_block_and_table() {
+        let renderer = MarkdownRenderer::new();
+        renderer.set_center_text(true);
+        let elements = renderer
+            .parse("```rust\nlet x = 1;\n```\n\n| a | b |\n|---|---|\n| 1 | 2 |\n")
+            .expect("parse");
+
+        let ctx = egui::Context::default();
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                renderer.render_to_ui(ui, &elements);
+            });
+        });
+    }
+
+    #[test]
+    fn test_set_theme_keeps_dark_mode_in_sync() {
+        let mut renderer = MarkdownRenderer::new();
+
+        renderer.set_theme(Theme::Latte);
+        assert_eq!(renderer.theme, Theme::Latte);
+        assert!(!renderer.dark_mode);
+
+        renderer.set_theme(Theme::Mocha);
+        assert_eq!(renderer.theme, Theme::Mocha);
         assert!(renderer.dark_mode);
     }
 

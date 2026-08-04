@@ -2,9 +2,10 @@
 ///
 /// This module contains the primary app state, UI logic, and event handling
 /// for the markdown viewer application built with egui.
+use crate::window_state::CenterWidth;
 use crate::{
-    apply_dark_mode_visuals, load_app_settings, save_app_settings, AppSettings, MarkdownElement,
-    MarkdownRenderer, MermaidTheme, SampleFile, ThemeColors, WindowState, SAMPLE_FILES,
+    apply_theme_visuals, load_app_settings, save_app_settings, AppSettings, MarkdownElement,
+    MarkdownRenderer, MermaidTheme, SampleFile, Theme, ThemeColors, WindowState, SAMPLE_FILES,
 };
 use anyhow::{bail, Result};
 use crossbeam_channel::{unbounded, Receiver, Sender};
@@ -86,7 +87,22 @@ const ASYNC_LOAD_THRESHOLD_BYTES: u64 = 2 * 1024 * 1024;
 /// Maximum number of entries in the navigation history
 const MAX_HISTORY_SIZE: usize = 100;
 const STATUS_BAR_LEFT_MIN_WIDTH: f32 = 220.0;
-const STATUS_BAR_THEME_WIDTH: f32 = 64.0;
+/// Preset background colors offered under View > Background, alongside a free color picker.
+/// The first entry restores the theme's own background.
+const BACKGROUND_PRESETS: [(&str, Option<[u8; 3]>); 6] = [
+    ("Theme default", None),
+    ("Soft dark", Some([32, 33, 36])),
+    ("Warm dark", Some([38, 38, 36])),
+    ("Slate", Some([24, 28, 36])),
+    ("Paper", Some([250, 249, 245])),
+    ("White", Some([255, 255, 255])),
+];
+/// Floor for the centered column, in points. Below this a narrow window would squeeze the
+/// text into an unreadable ribbon, so centering yields and the full width is used instead.
+const CENTERED_CONTENT_MIN_WIDTH: f32 = 320.0;
+/// Width reserved for the status bar theme button.
+/// Sized for the longest `Theme::short_label()` ("Macchiato"), not the full menu label.
+const STATUS_BAR_THEME_WIDTH: f32 = 96.0;
 const STATUS_BAR_SEPARATOR_WIDTH: f32 = 10.0;
 const STATUS_BAR_PENDING_MAX_WIDTH: f32 = 220.0;
 
@@ -100,6 +116,8 @@ thread_local! {
     static FORCED_SCAN_ENTRY_ERROR: RefCell<bool> = const { RefCell::new(false) };
     static FORCED_READ_LOSSY_ERROR: RefCell<bool> = const { RefCell::new(false) };
     static FORCED_MERMAID_THEME_SELECTION: RefCell<Option<MermaidTheme>> = const { RefCell::new(None) };
+    static FORCED_THEME_SELECTION: RefCell<Option<Theme>> = const { RefCell::new(None) };
+    static FORCED_CENTER_WIDTH_SELECTION: RefCell<Option<CenterWidth>> = const { RefCell::new(None) };
 }
 
 #[cfg(test)]
@@ -124,6 +142,32 @@ fn mermaid_theme_action_triggered(triggered: bool, variant: MermaidTheme) -> boo
 
 #[cfg(any(not(test), not(feature = "mermaid-quickjs")))]
 fn mermaid_theme_action_triggered(triggered: bool, _variant: MermaidTheme) -> bool {
+    triggered
+}
+
+/// Lets a test click one specific entry of the View > Theme submenu.
+/// A single forced action id cannot do this, because every entry shares one id.
+#[cfg(test)]
+fn theme_action_triggered(triggered: bool, variant: Theme) -> bool {
+    triggered
+        || FORCED_THEME_SELECTION.with(|slot| slot.borrow().is_some_and(|forced| forced == variant))
+}
+
+#[cfg(not(test))]
+fn theme_action_triggered(triggered: bool, _variant: Theme) -> bool {
+    triggered
+}
+
+/// Same forcing hook as `theme_action_triggered`, for the Center Width submenu.
+#[cfg(test)]
+fn center_width_action_triggered(triggered: bool, variant: CenterWidth) -> bool {
+    triggered
+        || FORCED_CENTER_WIDTH_SELECTION
+            .with(|slot| slot.borrow().is_some_and(|forced| forced == variant))
+}
+
+#[cfg(not(test))]
+fn center_width_action_triggered(triggered: bool, _variant: CenterWidth) -> bool {
     triggered
 }
 
@@ -709,6 +753,7 @@ impl MarkdownViewerApp {
         // Apply loaded settings to renderer
         app.renderer
             .set_allow_remote_images(app.settings.allow_remote_images);
+        app.renderer.set_theme(app.settings.theme);
         app.renderer
             .set_mermaid_theme(app.settings.mermaid_theme.resolve(app.settings.dark_mode));
         // Load welcome content by default
@@ -2053,6 +2098,34 @@ impl MarkdownViewerApp {
         ui.horizontal(|ui| {
             let clicked = ui
                 .add(egui::SelectableLabel::new(
+                    self.settings.centered_layout,
+                    Self::menu_text_with_mnemonic(
+                        None,
+                        "Center Document",
+                        'C',
+                        alt_pressed,
+                        menu_text_color,
+                    ),
+                ))
+                .clicked();
+            if app_action_triggered(clicked, "menu_center_document") {
+                self.toggle_centered_layout();
+            }
+        });
+
+        ui.menu_button(
+            Self::menu_text_with_mnemonic(None, "Center Width", 'W', alt_pressed, menu_text_color),
+            |ui| self.render_center_width_menu_contents(ui),
+        );
+
+        ui.menu_button(
+            Self::menu_text_with_mnemonic(None, "Background", 'B', alt_pressed, menu_text_color),
+            |ui| self.render_background_menu_contents(ui),
+        );
+
+        ui.horizontal(|ui| {
+            let clicked = ui
+                .add(egui::SelectableLabel::new(
                     self.settings.allow_remote_images,
                     Self::menu_text_with_mnemonic(
                         None,
@@ -2072,6 +2145,11 @@ impl MarkdownViewerApp {
                 }
             }
         });
+
+        ui.menu_button(
+            Self::menu_text_with_mnemonic(None, "Theme", 'h', alt_pressed, menu_text_color),
+            |ui| self.render_theme_menu_contents(ui),
+        );
 
         #[cfg(feature = "mermaid-quickjs")]
         ui.menu_button(
@@ -2288,14 +2366,17 @@ impl MarkdownViewerApp {
     }
     /// Apply the saved theme preference to egui visuals.
     pub fn apply_saved_theme(&self, ctx: &Context) {
-        apply_dark_mode_visuals(ctx, self.settings.dark_mode);
+        apply_theme_visuals(ctx, self.settings.theme, self.settings.background_override);
     }
 
-    /// Toggle between dark and light mode: flip setting, update visuals, re-parse content.
-    fn toggle_theme(&mut self, ctx: &Context) {
-        self.settings.dark_mode = !self.settings.dark_mode;
-        apply_dark_mode_visuals(ctx, self.settings.dark_mode);
-        self.renderer.set_dark_mode(self.settings.dark_mode);
+    /// Switch to a theme: store it, update visuals and renderer, re-parse content.
+    ///
+    /// Re-parsing is required because syntax highlighting colors are baked into the parsed
+    /// elements at parse time, not at paint time.
+    fn apply_theme_selection(&mut self, ctx: &Context, theme: Theme) {
+        self.settings.set_theme(theme);
+        apply_theme_visuals(ctx, theme, self.settings.background_override);
+        self.renderer.set_theme(theme);
         // Update mermaid theme resolution (Auto resolves differently for dark/light)
         let resolved = self.settings.mermaid_theme.resolve(self.settings.dark_mode);
         self.renderer.set_mermaid_theme(resolved);
@@ -2310,8 +2391,86 @@ impl MarkdownViewerApp {
         let _ = save_app_settings(&self.settings);
     }
 
+    /// Step to the next theme, wrapping at the end of the list.
+    ///
+    /// Shared by the status bar button and the theme shortcut. It cycles every theme rather
+    /// than flipping dark/light, so the button can reach all of them; View > Theme is still
+    /// there for jumping straight to one.
+    fn cycle_theme(&mut self, ctx: &Context) {
+        let next = self.settings.theme.next();
+        self.apply_theme_selection(ctx, next);
+    }
+
     fn request_theme_toggle(&mut self) {
         self.theme_toggle_requested = true;
+    }
+
+    /// Draw the View > Center Width submenu.
+    fn render_center_width_menu_contents(&mut self, ui: &mut egui::Ui) {
+        let current = self.settings.center_width;
+        for variant in CenterWidth::ALL {
+            let selected = current == variant;
+            let clicked = ui
+                .add(egui::SelectableLabel::new(selected, variant.label()))
+                .clicked();
+            if center_width_action_triggered(clicked, variant) {
+                self.settings.center_width = variant;
+                if let Err(e) = save_app_settings(&self.settings) {
+                    eprintln!("Failed to save app settings: {e}");
+                }
+                ui.close_menu();
+            }
+        }
+    }
+
+    /// Draw the View > Background submenu: presets plus a free color picker.
+    fn render_background_menu_contents(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let mut chosen: Option<Option<[u8; 3]>> = None;
+
+        for (label, preset) in BACKGROUND_PRESETS {
+            let selected = self.settings.background_override == preset;
+            let clicked = ui
+                .add(egui::SelectableLabel::new(selected, label))
+                .clicked();
+            if app_action_triggered(clicked, "menu_background_preset") {
+                chosen = Some(preset);
+            }
+        }
+
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.label("Custom");
+            // Seed the picker with whatever is currently showing, so dragging it starts
+            // from the active color rather than from black.
+            let current = self
+                .settings
+                .background_override
+                .unwrap_or_else(|| ctx.style().visuals.panel_fill.to_srgba_unmultiplied()[..3].try_into().unwrap_or([0, 0, 0]));
+            let mut rgb = current;
+            if ui.color_edit_button_srgb(&mut rgb).changed() {
+                chosen = Some(Some(rgb));
+            }
+        });
+
+        if let Some(background) = chosen {
+            self.settings.background_override = background;
+            apply_theme_visuals(&ctx, self.settings.theme, background);
+            if let Err(e) = save_app_settings(&self.settings) {
+                eprintln!("Failed to save app settings: {e}");
+            }
+        }
+    }
+
+    /// Toggle View > Center Document and persist it.
+    ///
+    /// No re-parse is needed: centering only changes the width the elements are laid out
+    /// into, and layout happens every frame.
+    fn toggle_centered_layout(&mut self) {
+        self.settings.centered_layout = !self.settings.centered_layout;
+        if let Err(e) = save_app_settings(&self.settings) {
+            eprintln!("Failed to save app settings: {e}");
+        }
     }
 
     #[cfg(feature = "mermaid-quickjs")]
@@ -2335,6 +2494,24 @@ impl MarkdownViewerApp {
                 .clicked();
             if mermaid_theme_action_triggered(clicked, variant) {
                 self.apply_mermaid_theme_selection(variant);
+                ui.close_menu();
+            }
+        }
+    }
+
+    /// Draw the View > Theme submenu.
+    fn render_theme_menu_contents(&mut self, ui: &mut egui::Ui) {
+        // Cloning the Context is an Arc bump; it is needed because `self` is borrowed
+        // mutably below while `ui` still owns the borrow of its own context.
+        let ctx = ui.ctx().clone();
+        let current = self.settings.theme;
+        for variant in Theme::ALL {
+            let selected = current == variant;
+            let clicked = ui
+                .add(egui::SelectableLabel::new(selected, variant.label()))
+                .clicked();
+            if theme_action_triggered(clicked, variant) {
+                self.apply_theme_selection(&ctx, variant);
                 ui.close_menu();
             }
         }
@@ -2494,7 +2671,7 @@ impl MarkdownViewerApp {
     }
 
     fn render_status_bar_left(&mut self, ui: &mut egui::Ui) {
-        let tc = ThemeColors::current(self.settings.dark_mode);
+        let tc = ThemeColors::for_theme(self.settings.theme);
         let mut aux_labels: Vec<(String, Option<Color32>, bool, Option<f32>)> = Vec::new();
 
         if let Some(pending) = &self.pending_file_load {
@@ -2613,11 +2790,7 @@ impl MarkdownViewerApp {
                     strip.cell(|ui| self.render_status_bar_left(ui));
                     strip.cell(|ui| {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let label = if self.settings.dark_mode {
-                                "Dark"
-                            } else {
-                                "Light"
-                            };
+                            let label = self.settings.theme.short_label();
                             if app_action_triggered(
                                 ui.small_button(label).clicked(),
                                 "status_theme_toggle",
@@ -2743,7 +2916,7 @@ impl MarkdownViewerApp {
 
                 // Draw border
                 ui.painter()
-                    .rect_stroke(border_rect, 8.0, egui::Stroke::new(4.0, border_color));
+                    .rect_stroke(border_rect, 8.0, egui::Stroke::new(4.0_f32, border_color));
 
                 // Center text
                 ui.allocate_ui_at_rect(screen_rect, |ui| {
@@ -2898,7 +3071,7 @@ impl MarkdownViewerApp {
         // Handle deferred theme toggle
         if self.theme_toggle_requested {
             self.theme_toggle_requested = false;
-            self.toggle_theme(ctx);
+            self.cycle_theme(ctx);
         }
 
         // Handle deferred view toggle outside of input context
@@ -3034,7 +3207,36 @@ impl MarkdownViewerApp {
 
                             self.renderer
                                 .set_select_all_highlight(self.select_all_active);
-                            self.renderer.render_to_ui(ui, &self.parsed_elements);
+
+                            // Centered layout: narrow the document to a share of the window
+                            // and pad it equally on both sides. The renderer separately
+                            // centers each line of paragraph and header text.
+                            self.renderer.set_center_text(self.settings.centered_layout);
+                            let full_width = ui.available_width();
+                            let mut content_width = full_width;
+                            let mut side_pad = 0.0;
+                            if self.settings.centered_layout {
+                                let wanted =
+                                    full_width * self.settings.center_width.fraction();
+                                content_width =
+                                    wanted.max(CENTERED_CONTENT_MIN_WIDTH).min(full_width);
+                                side_pad = (full_width - content_width) * 0.5;
+                            }
+
+                            if side_pad > 0.0 {
+                                ui.horizontal(|ui| {
+                                    // Without this the layout's default x spacing would be
+                                    // added on top of the padding, shifting the column right.
+                                    ui.spacing_mut().item_spacing.x = 0.0;
+                                    ui.add_space(side_pad);
+                                    ui.vertical(|ui| {
+                                        ui.set_max_width(content_width);
+                                        self.renderer.render_to_ui(ui, &self.parsed_elements);
+                                    });
+                                });
+                            } else {
+                                self.renderer.render_to_ui(ui, &self.parsed_elements);
+                            }
                             // If a header anchor was clicked, scroll to it
                             if let Some(anchor) = self.renderer.take_pending_anchor() {
                                 if let Some(rect) = self.renderer.header_rect_for(&anchor) {
@@ -3233,7 +3435,7 @@ impl MarkdownViewerApp {
             let mut fmt = default_fmt.clone();
             if underline && !applied && c.to_ascii_lowercase() == m {
                 // Use a subtle underline color; white works well on dark theme
-                fmt.underline = egui::Stroke::new(1.0, text_color);
+                fmt.underline = egui::Stroke::new(1.0_f32, text_color);
                 applied = true;
             }
             let s = c.to_string();
@@ -3647,6 +3849,18 @@ mod tests {
         }
     }
 
+    /// A window wide enough that the centered column leaves room to pad on both sides,
+    /// so the centered branch of the render path is actually taken.
+    fn wide_input() -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1920.0, 1080.0),
+            )),
+            ..Default::default()
+        }
+    }
+
     fn env_lock() -> std::sync::MutexGuard<'static, ()> {
         static ENV_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
         ENV_LOCK
@@ -3847,6 +4061,46 @@ mod tests {
     impl Drop for ForcedMermaidThemeSelection {
         fn drop(&mut self) {
             FORCED_MERMAID_THEME_SELECTION.with(|slot| {
+                slot.replace(self.previous);
+            });
+        }
+    }
+
+    /// RAII guard that makes one View > Center Width entry report itself as clicked.
+    struct ForcedCenterWidthSelection {
+        previous: Option<CenterWidth>,
+    }
+
+    impl ForcedCenterWidthSelection {
+        fn new(width: CenterWidth) -> Self {
+            let previous = FORCED_CENTER_WIDTH_SELECTION.with(|slot| slot.replace(Some(width)));
+            Self { previous }
+        }
+    }
+
+    impl Drop for ForcedCenterWidthSelection {
+        fn drop(&mut self) {
+            FORCED_CENTER_WIDTH_SELECTION.with(|slot| {
+                slot.replace(self.previous);
+            });
+        }
+    }
+
+    /// RAII guard that makes one View > Theme entry report itself as clicked.
+    struct ForcedThemeSelection {
+        previous: Option<Theme>,
+    }
+
+    impl ForcedThemeSelection {
+        fn new(theme: Theme) -> Self {
+            let previous = FORCED_THEME_SELECTION.with(|slot| slot.replace(Some(theme)));
+            Self { previous }
+        }
+    }
+
+    impl Drop for ForcedThemeSelection {
+        fn drop(&mut self) {
+            FORCED_THEME_SELECTION.with(|slot| {
                 slot.replace(self.previous);
             });
         }
@@ -5167,13 +5421,13 @@ The end.
     #[test]
     fn test_update_impl_applies_deferred_theme_toggle() {
         let mut app = MarkdownViewerApp::new();
-        let initial = app.settings.dark_mode;
+        app.settings.set_theme(Theme::Dark);
         app.theme_toggle_requested = true;
 
         let ctx = egui::Context::default();
         run_app_frame(&mut app, &ctx, default_input());
 
-        assert_eq!(app.settings.dark_mode, !initial);
+        assert_eq!(app.settings.theme, Theme::Dark.next());
         assert!(!app.theme_toggle_requested);
     }
 
@@ -8230,37 +8484,43 @@ The end.
     }
 
     #[test]
-    fn test_toggle_theme() {
+    fn test_cycle_theme() {
         let mut app = MarkdownViewerApp::new();
-        assert!(app.settings.dark_mode); // default is dark
+        app.settings.set_theme(Theme::Dark);
         let ctx = egui::Context::default();
-        app.toggle_theme(&ctx);
-        assert!(!app.settings.dark_mode); // now light
-        app.toggle_theme(&ctx);
-        assert!(app.settings.dark_mode); // back to dark
+
+        // Dark is first in the list, so one step lands on the second entry.
+        app.cycle_theme(&ctx);
+        assert_eq!(app.settings.theme, Theme::Light);
+        assert!(!app.settings.dark_mode);
+
+        // The third entry is a light theme too, which is what the old dark/light
+        // toggle could never reach from the status bar button.
+        app.cycle_theme(&ctx);
+        assert_eq!(app.settings.theme, Theme::ClaudeLight);
     }
 
     #[test]
-    fn test_toggle_theme_with_empty_content_skips_reparse() {
+    fn test_cycle_theme_with_empty_content_skips_reparse() {
         let mut app = MarkdownViewerApp::new();
         app.current_content.clear();
         app.parsed_elements.clear();
         let ctx = egui::Context::default();
 
-        app.toggle_theme(&ctx);
+        app.cycle_theme(&ctx);
 
         assert!(app.parsed_elements.is_empty());
         assert!(app.error_message.is_none());
     }
 
     #[test]
-    fn test_toggle_theme_parse_error_sets_message() {
+    fn test_cycle_theme_parse_error_sets_message() {
         let mut app = MarkdownViewerApp::new();
         let ctx = egui::Context::default();
         app.current_content = "# Parse".to_string();
 
         crate::markdown_renderer::force_parse_error_once();
-        app.toggle_theme(&ctx);
+        app.cycle_theme(&ctx);
 
         assert_eq!(
             app.error_message.as_deref(),
@@ -8269,13 +8529,13 @@ The end.
     }
 
     #[test]
-    fn test_toggle_theme_reparses_non_empty_content_successfully() {
+    fn test_cycle_theme_reparses_non_empty_content_successfully() {
         let mut app = MarkdownViewerApp::new();
         let ctx = egui::Context::default();
         app.current_content = "# Heading\n\nBody".to_string();
         app.parsed_elements.clear();
 
-        app.toggle_theme(&ctx);
+        app.cycle_theme(&ctx);
 
         assert!(!app.parsed_elements.is_empty());
     }
@@ -8312,7 +8572,7 @@ The end.
         let (_guard, config_dir) = set_config_env(temp_dir.path());
 
         let mut app = MarkdownViewerApp::new();
-        app.settings.dark_mode = false;
+        app.settings.set_theme(Theme::Light);
         app.settings.mermaid_theme = MermaidTheme::Auto;
 
         let _forced = ForcedMermaidThemeSelection::new(MermaidTheme::Neutral);
@@ -8339,7 +8599,7 @@ The end.
         let _guard = set_config_root_env(&bad_root);
 
         let mut app = MarkdownViewerApp::new();
-        app.settings.dark_mode = false;
+        app.settings.set_theme(Theme::Light);
 
         app.apply_mermaid_theme_selection(MermaidTheme::Forest);
 
@@ -8381,17 +8641,276 @@ The end.
     }
 
     #[test]
+    fn test_toggle_centered_layout_flips_and_persists() -> Result<()> {
+        let _lock = env_lock();
+        let temp_dir = TempDir::new()?;
+        let (_guard, config_dir) = set_config_env(temp_dir.path());
+
+        let mut app = MarkdownViewerApp::new();
+        assert!(!app.settings.centered_layout, "default is off");
+
+        app.toggle_centered_layout();
+        assert!(app.settings.centered_layout);
+        let saved = std::fs::read_to_string(config_dir.join("settings.txt"))?;
+        assert!(saved.contains("centered_layout=1"));
+
+        app.toggle_centered_layout();
+        assert!(!app.settings.centered_layout);
+        let saved = std::fs::read_to_string(config_dir.join("settings.txt"))?;
+        assert!(saved.contains("centered_layout=0"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_centered_layout_padding_math() {
+        // The rule the render path applies: take the chosen share of the window, floor it,
+        // split whatever is left over into two equal margins.
+        let compute = |full: f32, centered: bool, width: CenterWidth| -> (f32, f32) {
+            if !centered {
+                return (full, 0.0);
+            }
+            let wanted = full * width.fraction();
+            let content = wanted.max(CENTERED_CONTENT_MIN_WIDTH).min(full);
+            (content, (full - content) * 0.5)
+        };
+
+        // Each preset gives a different column, which is the point of the setting.
+        let (content, pad) = compute(1000.0, true, CenterWidth::Medium);
+        assert_eq!(content, 600.0);
+        assert_eq!(pad, 200.0);
+
+        let (content, pad) = compute(1000.0, true, CenterWidth::Narrow);
+        assert_eq!(content, 450.0);
+        assert_eq!(pad, 275.0);
+
+        let (content, pad) = compute(1000.0, true, CenterWidth::Wide);
+        assert_eq!(content, 800.0);
+        assert_eq!(pad, 100.0);
+
+        // Full width leaves nothing to pad, so centering is effectively off.
+        let (content, pad) = compute(1000.0, true, CenterWidth::Full);
+        assert_eq!(content, 1000.0);
+        assert_eq!(pad, 0.0);
+
+        // Margins scale with the window, so centering stays visible when maximized.
+        let (content, pad) = compute(2000.0, true, CenterWidth::Medium);
+        assert_eq!(content, 1200.0);
+        assert_eq!(pad, 400.0);
+
+        // Very narrow window: the floor wins and the column takes the full width,
+        // which leaves no padding rather than an unreadable ribbon.
+        let (content, pad) = compute(300.0, true, CenterWidth::Medium);
+        assert_eq!(content, 300.0);
+        assert_eq!(pad, 0.0);
+
+        // Setting off: unchanged behavior regardless of window width.
+        let (content, pad) = compute(2000.0, false, CenterWidth::Narrow);
+        assert_eq!(content, 2000.0);
+        assert_eq!(pad, 0.0);
+    }
+
+    #[test]
+    fn test_render_center_width_menu_persists_selection() -> Result<()> {
+        let _lock = env_lock();
+        let temp_dir = TempDir::new()?;
+        let (_guard, config_dir) = set_config_env(temp_dir.path());
+
+        let mut app = MarkdownViewerApp::new();
+        assert_eq!(app.settings.center_width, CenterWidth::Medium);
+
+        let _forced = ForcedCenterWidthSelection::new(CenterWidth::Narrow);
+        let ctx = egui::Context::default();
+        let _ = ctx.run(default_input(), |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                app.render_center_width_menu_contents(ui);
+            });
+        });
+
+        assert_eq!(app.settings.center_width, CenterWidth::Narrow);
+        let saved = std::fs::read_to_string(config_dir.join("settings.txt"))?;
+        assert!(saved.contains("center_width=narrow"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_background_menu_applies_preset_and_persists() -> Result<()> {
+        let _lock = env_lock();
+        let temp_dir = TempDir::new()?;
+        let (_guard, config_dir) = set_config_env(temp_dir.path());
+
+        let mut app = MarkdownViewerApp::new();
+        app.settings.set_theme(Theme::Dark);
+        assert_eq!(app.settings.background_override, None);
+
+        // Every preset entry shares one forced action id, so the last one wins here.
+        let _forced = ForcedAppActions::new(&["menu_background_preset"]);
+        let ctx = egui::Context::default();
+        let _ = ctx.run(default_input(), |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                app.render_background_menu_contents(ui);
+            });
+        });
+
+        let expected = BACKGROUND_PRESETS
+            .last()
+            .expect("presets are not empty")
+            .1;
+        assert_eq!(app.settings.background_override, expected);
+        let saved = std::fs::read_to_string(config_dir.join("settings.txt"))?;
+        assert!(saved.contains("background=#ffffff"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_background_override_replaces_only_the_panel_fill() {
+        let ctx = egui::Context::default();
+
+        apply_theme_visuals(&ctx, Theme::Dark, None);
+        let themed_text = ctx.style().visuals.widgets.noninteractive.fg_stroke.color;
+
+        apply_theme_visuals(&ctx, Theme::Dark, Some([32, 33, 36]));
+        let style = ctx.style();
+        assert_eq!(style.visuals.panel_fill, Color32::from_rgb(32, 33, 36));
+        assert_eq!(style.visuals.window_fill, Color32::from_rgb(32, 33, 36));
+        // A dark override under a dark theme still contrasts, so the theme's text survives.
+        // See theme.rs for the case where an override forces a readable text color instead.
+        assert_eq!(
+            style.visuals.widgets.noninteractive.fg_stroke.color,
+            themed_text
+        );
+    }
+
+    #[test]
+    fn test_render_frame_with_centered_layout() {
+        let _lock = env_lock();
+        let mut app = MarkdownViewerApp::new();
+        app.current_content = "# Title\n\nSome paragraph text.\n".to_string();
+        app.parsed_elements = app.renderer.parse(&app.current_content).expect("parse");
+
+        let ctx = egui::Context::default();
+
+        // Both settings must render a frame without panicking, and the padded branch is
+        // only reachable when the window is wider than the cap.
+        app.settings.centered_layout = false;
+        run_app_frame(&mut app, &ctx, wide_input());
+
+        app.settings.centered_layout = true;
+        run_app_frame(&mut app, &ctx, wide_input());
+
+        // Narrow window: centering is on but there is no room to pad, so the
+        // unpadded branch runs instead.
+        run_app_frame(&mut app, &ctx, default_input());
+    }
+
+    #[test]
+    fn test_theme_action_triggered_matches_only_forced_variant() {
+        let _forced = ForcedThemeSelection::new(Theme::Mocha);
+
+        assert!(theme_action_triggered(false, Theme::Mocha));
+        assert!(!theme_action_triggered(false, Theme::Latte));
+        // A real click still wins regardless of what is forced.
+        assert!(theme_action_triggered(true, Theme::Latte));
+    }
+
+    #[test]
+    fn test_apply_theme_selection_updates_renderer_and_persists() -> Result<()> {
+        let _lock = env_lock();
+        let temp_dir = TempDir::new()?;
+        let (_guard, config_dir) = set_config_env(temp_dir.path());
+
+        let mut app = MarkdownViewerApp::new();
+        let ctx = egui::Context::default();
+
+        app.apply_theme_selection(&ctx, Theme::Macchiato);
+
+        assert_eq!(app.settings.theme, Theme::Macchiato);
+        assert!(app.settings.dark_mode);
+        assert!(ctx.style().visuals.dark_mode);
+
+        let saved = std::fs::read_to_string(config_dir.join("settings.txt"))?;
+        assert!(saved.contains("theme=macchiato"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_render_theme_menu_applies_selection_and_persists() -> Result<()> {
+        let _lock = env_lock();
+        let temp_dir = TempDir::new()?;
+        let (_guard, config_dir) = set_config_env(temp_dir.path());
+
+        let mut app = MarkdownViewerApp::new();
+        app.settings.set_theme(Theme::Dark);
+
+        let _forced = ForcedThemeSelection::new(Theme::Latte);
+        let ctx = egui::Context::default();
+        let _ = ctx.run(default_input(), |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                app.render_theme_menu_contents(ui);
+            });
+        });
+
+        assert_eq!(app.settings.theme, Theme::Latte);
+        assert!(!app.settings.dark_mode);
+        let saved = std::fs::read_to_string(config_dir.join("settings.txt"))?;
+        assert!(saved.contains("theme=latte"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_cycle_theme_wraps_through_every_theme() {
+        let _lock = env_lock();
+        let mut app = MarkdownViewerApp::new();
+        let ctx = egui::Context::default();
+
+        // Starting anywhere, cycling ALL.len() times must return to the start and must
+        // visit every theme exactly once on the way.
+        app.settings.set_theme(Theme::ClaudeDark);
+        let mut seen = Vec::new();
+        for _ in 0..Theme::ALL.len() {
+            seen.push(app.settings.theme);
+            app.cycle_theme(&ctx);
+        }
+
+        assert_eq!(app.settings.theme, Theme::ClaudeDark, "cycle must wrap");
+        assert_eq!(seen.len(), Theme::ALL.len());
+        for theme in Theme::ALL {
+            assert!(seen.contains(&theme), "{theme:?} was never reached");
+        }
+    }
+
+    #[test]
+    fn test_status_button_reaches_every_theme() {
+        // The status bar button routes through the same deferred request as the shortcut,
+        // so cycling is what it now does rather than flipping dark/light.
+        let _lock = env_lock();
+        let mut app = MarkdownViewerApp::new();
+        app.settings.set_theme(Theme::Dark);
+        let ctx = egui::Context::default();
+
+        for _ in 0..Theme::ALL.len() {
+            app.request_theme_toggle();
+            run_app_frame(&mut app, &ctx, default_input());
+        }
+        assert_eq!(app.settings.theme, Theme::Dark);
+    }
+
+    #[test]
     fn test_apply_saved_theme_respects_setting() {
         let mut app = MarkdownViewerApp::new();
         let ctx = egui::Context::default();
 
-        app.settings.dark_mode = false;
+        app.settings.set_theme(Theme::Light);
         app.apply_saved_theme(&ctx);
         assert!(!ctx.style().visuals.dark_mode);
 
-        app.settings.dark_mode = true;
+        app.settings.set_theme(Theme::Dark);
         app.apply_saved_theme(&ctx);
         assert!(ctx.style().visuals.dark_mode);
+
+        // A Catppuccin flavor must reach the visuals too, not just the built-ins.
+        app.settings.set_theme(Theme::Latte);
+        app.apply_saved_theme(&ctx);
+        assert!(!ctx.style().visuals.dark_mode);
     }
 
     #[test]

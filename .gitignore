@@ -17,3 +17,4 @@ tests/d2_visual/actual/
 dump_test/
 __pycache__/
 .pytest_cache/
+/.idea

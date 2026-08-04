@@ -61,8 +61,8 @@ mod test_priority {
 pub use app::{MarkdownViewerApp, APP_TITLE_PREFIX};
 pub use markdown_renderer::{MarkdownElement, MarkdownRenderer};
 pub use sample_files::{SampleFile, SAMPLE_FILES};
-pub use theme::{apply_dark_mode_visuals, ThemeColors};
+pub use theme::{apply_dark_mode_visuals, apply_theme_visuals, ThemeColors};
 pub use window_state::{
     load_app_settings, load_window_state, sanitize_window_state, save_app_settings,
-    save_window_state, AppSettings, MermaidTheme, WindowState,
+    save_window_state, AppSettings, CenterWidth, MermaidTheme, Theme, WindowState,
 };

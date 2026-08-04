@@ -813,11 +813,11 @@ impl DiagramRendererCore {
         code: &str,
         code_font_size: f32,
     ) {
-        let tc = ThemeColors::current(ui.visuals().dark_mode);
+        let tc = ThemeColors::from_ui(ui);
         let label = self.config.error_label;
         egui::Frame::none()
             .fill(tc.box_bg)
-            .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(200, 80, 80)))
+            .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(200, 80, 80)))
             .inner_margin(8.0)
             .show(ui, |ui| {
                 ui.label(
