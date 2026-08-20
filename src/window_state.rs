@@ -113,19 +113,267 @@ impl MermaidTheme {
     }
 }
 
+/// Application-wide color theme selection.
+///
+/// `Dark` and `Light` are mdmdview's own hand-tuned palettes and stay the defaults.
+/// The four Catppuccin flavors come from the `catppuccin-egui` crate, which supplies both
+/// the egui widget visuals and the named colors that `theme::ThemeColors` is derived from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Theme {
+    Dark,
+    Light,
+    ClaudeLight,
+    ClaudeDark,
+    GitHubLight,
+    GitHubDark,
+    Latte,
+    Frappe,
+    Macchiato,
+    Mocha,
+}
+
+impl Theme {
+    /// True when this theme paints on a dark background.
+    ///
+    /// Everything that still reasons in terms of a dark/light bool — Mermaid's `Auto`
+    /// resolution, `egui::Visuals`, the status bar label — asks this rather than reading
+    /// `AppSettings::dark_mode` directly.
+    pub fn is_dark(self) -> bool {
+        match self {
+            Self::Dark
+            | Self::ClaudeDark
+            | Self::GitHubDark
+            | Self::Frappe
+            | Self::Macchiato
+            | Self::Mocha => true,
+            Self::Light | Self::ClaudeLight | Self::GitHubLight | Self::Latte => false,
+        }
+    }
+
+    /// The theme a bare dark/light bool maps to.
+    ///
+    /// Used for settings written by versions before themes existed, and by the
+    /// bool-taking compatibility wrappers.
+    pub fn from_dark_mode(dark: bool) -> Self {
+        if dark {
+            Self::Dark
+        } else {
+            Self::Light
+        }
+    }
+
+    /// Serialize to a settings string for persistence.
+    pub fn as_setting(self) -> &'static str {
+        match self {
+            Self::Dark => "dark",
+            Self::Light => "light",
+            Self::ClaudeLight => "claude-light",
+            Self::ClaudeDark => "claude-dark",
+            Self::GitHubLight => "github-light",
+            Self::GitHubDark => "github-dark",
+            Self::Latte => "latte",
+            Self::Frappe => "frappe",
+            Self::Macchiato => "macchiato",
+            Self::Mocha => "mocha",
+        }
+    }
+
+    /// Parse from a settings string.
+    ///
+    /// Returns `None` for anything unrecognized — including a missing key — so the caller
+    /// can fall back to the legacy `dark_mode` bool instead of silently forcing a theme.
+    pub fn from_setting(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "dark" => Some(Self::Dark),
+            "light" => Some(Self::Light),
+            // Bare "claude"/"github" are what the light-only build wrote; keep them working.
+            "claude" | "claude-light" => Some(Self::ClaudeLight),
+            "claude-dark" => Some(Self::ClaudeDark),
+            "github" | "github-light" => Some(Self::GitHubLight),
+            "github-dark" => Some(Self::GitHubDark),
+            "latte" => Some(Self::Latte),
+            "frappe" => Some(Self::Frappe),
+            "macchiato" => Some(Self::Macchiato),
+            "mocha" => Some(Self::Mocha),
+            _ => None,
+        }
+    }
+
+    /// All variants in menu display order.
+    pub const ALL: [Theme; 10] = [
+        Self::Dark,
+        Self::Light,
+        Self::ClaudeLight,
+        Self::ClaudeDark,
+        Self::GitHubLight,
+        Self::GitHubDark,
+        Self::Latte,
+        Self::Frappe,
+        Self::Macchiato,
+        Self::Mocha,
+    ];
+
+    /// The next theme in `ALL`, wrapping at the end.
+    ///
+    /// Drives the status bar button and the theme shortcut, so both step through every
+    /// theme rather than flipping between the two built-ins.
+    pub fn next(self) -> Self {
+        let index = Self::ALL.iter().position(|candidate| *candidate == self);
+        match index {
+            Some(index) => Self::ALL[(index + 1) % Self::ALL.len()],
+            // Unreachable while ALL lists every variant. Falling back to the first entry
+            // keeps the button working rather than panicking if one is ever missed.
+            None => Self::ALL[0],
+        }
+    }
+
+    /// Display label for UI menus.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Dark => "Dark",
+            Self::Light => "Light",
+            Self::ClaudeLight => "Claude Light",
+            Self::ClaudeDark => "Claude Dark",
+            Self::GitHubLight => "GitHub Light",
+            Self::GitHubDark => "GitHub Dark",
+            Self::Latte => "Catppuccin Latte",
+            Self::Frappe => "Catppuccin Frappé",
+            Self::Macchiato => "Catppuccin Macchiato",
+            Self::Mocha => "Catppuccin Mocha",
+        }
+    }
+
+    /// Compact label for the status bar, where horizontal space is reserved up front.
+    /// "Macchiato" is the longest value and sets `STATUS_BAR_THEME_WIDTH` in `app.rs`.
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Dark => "Dark",
+            Self::Light => "Light",
+            Self::ClaudeLight => "Claude",
+            Self::ClaudeDark => "Claude",
+            Self::GitHubLight => "GitHub",
+            Self::GitHubDark => "GitHub",
+            Self::Latte => "Latte",
+            Self::Frappe => "Frappé",
+            Self::Macchiato => "Macchiato",
+            Self::Mocha => "Mocha",
+        }
+    }
+}
+
+/// How wide the centered document column is, as a share of the window.
+///
+/// The column is a fraction rather than a fixed width so the margins hold at any window
+/// size or DPI. This enum is what makes that fraction adjustable instead of baked in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CenterWidth {
+    Narrow,
+    Medium,
+    Wide,
+    Full,
+}
+
+impl CenterWidth {
+    /// Share of the window width the document column occupies.
+    pub fn fraction(self) -> f32 {
+        match self {
+            Self::Narrow => 0.45,
+            Self::Medium => 0.60,
+            Self::Wide => 0.80,
+            Self::Full => 1.00,
+        }
+    }
+
+    pub fn as_setting(self) -> &'static str {
+        match self {
+            Self::Narrow => "narrow",
+            Self::Medium => "medium",
+            Self::Wide => "wide",
+            Self::Full => "full",
+        }
+    }
+
+    /// Parse from a settings string. Unknown values fall back to the default.
+    pub fn from_setting(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "narrow" => Self::Narrow,
+            "wide" => Self::Wide,
+            "full" => Self::Full,
+            _ => Self::Medium,
+        }
+    }
+
+    pub const ALL: [CenterWidth; 4] = [Self::Narrow, Self::Medium, Self::Wide, Self::Full];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Narrow => "Narrow (45%)",
+            Self::Medium => "Medium (60%)",
+            Self::Wide => "Wide (80%)",
+            Self::Full => "Full width (100%)",
+        }
+    }
+}
+
+/// Parse a `#rrggbb` or `rrggbb` color. Returns `None` for anything else, which the
+/// callers treat as "no override, use the theme's own background".
+pub fn parse_hex_color(s: &str) -> Option<[u8; 3]> {
+    let hex = s.trim().trim_start_matches('#');
+    if hex.len() != 6 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+    Some([r, g, b])
+}
+
+/// Format a color back to `#rrggbb` for persistence.
+pub fn format_hex_color(rgb: [u8; 3]) -> String {
+    format!("#{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2])
+}
+
 /// Application settings that persist across sessions
+///
+/// `dark_mode` is kept alongside `theme` rather than replaced by it: a large amount of
+/// render and test code branches on a plain bool, and the settings file written by older
+/// versions only has the bool. It is always `theme.is_dark()` — use `set_theme` to change
+/// either one so the two cannot drift apart.
 #[derive(Debug, Clone, Copy)]
 pub struct AppSettings {
     pub allow_remote_images: bool,
     pub dark_mode: bool,
+    pub theme: Theme,
+    /// When true the rendered document is capped to a readable width and centered in the
+    /// window instead of filling it from the left edge. Text stays left-aligned inside.
+    pub centered_layout: bool,
+    /// Width of the centered column, as a share of the window.
+    pub center_width: CenterWidth,
+    /// Background color that replaces the theme's own, when set.
+    /// Only the page background changes; text, links and code colors stay with the theme.
+    pub background_override: Option<[u8; 3]>,
     pub mermaid_theme: MermaidTheme,
+}
+
+impl AppSettings {
+    /// Select a theme, keeping the derived `dark_mode` bool in sync.
+    pub fn set_theme(&mut self, theme: Theme) {
+        self.theme = theme;
+        self.dark_mode = theme.is_dark();
+    }
 }
 
 impl Default for AppSettings {
     fn default() -> Self {
+        let dark = detect_os_dark_mode();
         Self {
             allow_remote_images: false,
-            dark_mode: detect_os_dark_mode(),
+            dark_mode: dark,
+            theme: Theme::from_dark_mode(dark),
+            // Off by default so an upgrade does not silently relayout existing documents.
+            centered_layout: false,
+            center_width: CenterWidth::Medium,
+            background_override: None,
             mermaid_theme: MermaidTheme::Auto,
         }
     }
@@ -364,6 +612,10 @@ pub fn load_app_settings() -> AppSettings {
         return AppSettings::default();
     };
     let mut settings = AppSettings::default();
+    // Collected rather than applied inline: `theme` and `dark_mode` describe the same
+    // choice, and which one wins is decided after the whole file has been read.
+    let mut parsed_theme: Option<Theme> = None;
+    let mut parsed_dark: Option<bool> = None;
     for line in contents.lines() {
         if let Some((key, value)) = line.split_once('=') {
             match key.trim() {
@@ -371,7 +623,19 @@ pub fn load_app_settings() -> AppSettings {
                     settings.allow_remote_images = matches!(value.trim(), "1" | "true");
                 }
                 "dark_mode" => {
-                    settings.dark_mode = matches!(value.trim(), "1" | "true");
+                    parsed_dark = Some(matches!(value.trim(), "1" | "true"));
+                }
+                "theme" => {
+                    parsed_theme = Theme::from_setting(value.trim());
+                }
+                "centered_layout" => {
+                    settings.centered_layout = matches!(value.trim(), "1" | "true");
+                }
+                "center_width" => {
+                    settings.center_width = CenterWidth::from_setting(value.trim());
+                }
+                "background" => {
+                    settings.background_override = parse_hex_color(value.trim());
                 }
                 "mermaid_theme" => {
                     settings.mermaid_theme = MermaidTheme::from_setting(value.trim());
@@ -380,7 +644,27 @@ pub fn load_app_settings() -> AppSettings {
             }
         }
     }
+    apply_theme_or_dark_mode(&mut settings, parsed_theme, parsed_dark);
     settings
+}
+
+/// Reconcile the two ways a theme can be stored.
+///
+/// An explicit `theme` always wins. Files written before themes existed only have
+/// `dark_mode`, so that bool is promoted to the matching built-in theme. When neither is
+/// present the defaults (which follow the OS preference) are left alone.
+fn apply_theme_or_dark_mode(
+    settings: &mut AppSettings,
+    parsed_theme: Option<Theme>,
+    parsed_dark: Option<bool>,
+) {
+    if let Some(theme) = parsed_theme {
+        settings.set_theme(theme);
+        return;
+    }
+    if let Some(dark) = parsed_dark {
+        settings.set_theme(Theme::from_dark_mode(dark));
+    }
 }
 
 pub fn save_app_settings(settings: &AppSettings) -> std::io::Result<()> {
@@ -402,7 +686,23 @@ fn write_app_settings_to(mut writer: impl Write, settings: &AppSettings) -> std:
         "allow_remote_images={}",
         settings.allow_remote_images as u8
     )?;
+    // dark_mode is still written so a downgrade to an older build keeps a sane mode.
     writeln!(writer, "dark_mode={}", settings.dark_mode as u8)?;
+    writeln!(writer, "theme={}", settings.theme.as_setting())?;
+    writeln!(
+        writer,
+        "centered_layout={}",
+        settings.centered_layout as u8
+    )?;
+    writeln!(writer, "center_width={}", settings.center_width.as_setting())?;
+    writeln!(
+        writer,
+        "background={}",
+        settings
+            .background_override
+            .map(format_hex_color)
+            .unwrap_or_else(|| "auto".to_string())
+    )?;
     writeln!(
         writer,
         "mermaid_theme={}",
@@ -426,11 +726,30 @@ fn load_app_settings_registry() -> Option<AppSettings> {
         .get_value::<String, _>("MermaidTheme")
         .map(|s| MermaidTheme::from_setting(&s))
         .unwrap_or(MermaidTheme::Auto);
-    Some(AppSettings {
+    let parsed_theme = key
+        .get_value::<String, _>("Theme")
+        .ok()
+        .and_then(|s| Theme::from_setting(&s));
+    let centered_layout: u32 = key.get_value("CenteredLayout").unwrap_or(0);
+    let center_width = key
+        .get_value::<String, _>("CenterWidth")
+        .map(|s| CenterWidth::from_setting(&s))
+        .unwrap_or(CenterWidth::Medium);
+    let background_override = key
+        .get_value::<String, _>("Background")
+        .ok()
+        .and_then(|s| parse_hex_color(&s));
+    let mut settings = AppSettings {
         allow_remote_images: allow_remote != 0,
         dark_mode,
+        theme: Theme::from_dark_mode(dark_mode),
+        centered_layout: centered_layout != 0,
+        center_width,
+        background_override,
         mermaid_theme,
-    })
+    };
+    apply_theme_or_dark_mode(&mut settings, parsed_theme, Some(dark_mode));
+    Some(settings)
 }
 
 #[cfg(all(windows, not(test)))]
@@ -442,6 +761,16 @@ fn save_app_settings_registry(settings: &AppSettings) -> std::io::Result<()> {
         hkcu.create_subkey_with_flags("Software\\MarkdownView", KEY_READ | KEY_WRITE)?;
     key.set_value("AllowRemoteImages", &(settings.allow_remote_images as u32))?;
     key.set_value("DarkMode", &(settings.dark_mode as u32))?;
+    key.set_value("Theme", &settings.theme.as_setting())?;
+    key.set_value("CenteredLayout", &(settings.centered_layout as u32))?;
+    key.set_value("CenterWidth", &settings.center_width.as_setting())?;
+    key.set_value(
+        "Background",
+        &settings
+            .background_override
+            .map(format_hex_color)
+            .unwrap_or_else(|| "auto".to_string()),
+    )?;
     key.set_value("MermaidTheme", &settings.mermaid_theme.as_setting())?;
     Ok(())
 }
@@ -996,6 +1325,10 @@ mod tests {
         let forced = AppSettings {
             allow_remote_images: true,
             dark_mode: false,
+            theme: Theme::Light,
+            centered_layout: false,
+            center_width: CenterWidth::Medium,
+            background_override: None,
             mermaid_theme: MermaidTheme::Forest,
         };
         force_settings_load_once(forced);
@@ -1107,6 +1440,10 @@ mod tests {
         let settings = AppSettings {
             allow_remote_images: true,
             dark_mode: true,
+            theme: Theme::Dark,
+            centered_layout: false,
+            center_width: CenterWidth::Medium,
+            background_override: None,
             mermaid_theme: MermaidTheme::Auto,
         };
         save_app_settings(&settings).expect("save");
@@ -1123,6 +1460,10 @@ mod tests {
         let settings = AppSettings {
             allow_remote_images: true,
             dark_mode: false,
+            theme: Theme::Light,
+            centered_layout: false,
+            center_width: CenterWidth::Medium,
+            background_override: None,
             mermaid_theme: MermaidTheme::Forest,
         };
 
@@ -1131,8 +1472,274 @@ mod tests {
         let contents = String::from_utf8(buffer).expect("settings utf8");
         assert_eq!(
             contents,
-            "allow_remote_images=1\ndark_mode=0\nmermaid_theme=forest\n"
+            "allow_remote_images=1\ndark_mode=0\ntheme=light\ncentered_layout=0\ncenter_width=medium\nbackground=auto\nmermaid_theme=forest\n"
         );
+    }
+
+    #[test]
+    fn test_load_app_settings_parses_centered_layout() {
+        let _lock = env_lock();
+        let temp = TempDir::new().expect("temp dir");
+        let (_guard, config_dir) = set_config_env(temp.path());
+
+        fs::create_dir_all(&config_dir).expect("create config dir");
+        let settings_path = config_dir.join("settings.txt");
+        fs::write(&settings_path, "centered_layout=1\n").expect("write");
+
+        let settings = load_app_settings();
+        assert!(settings.centered_layout);
+    }
+
+    #[test]
+    fn test_centered_layout_defaults_off_for_old_settings_files() {
+        let _lock = env_lock();
+        let temp = TempDir::new().expect("temp dir");
+        let (_guard, config_dir) = set_config_env(temp.path());
+
+        fs::create_dir_all(&config_dir).expect("create config dir");
+        let settings_path = config_dir.join("settings.txt");
+        // A settings file written before the setting existed must not turn it on.
+        fs::write(&settings_path, "dark_mode=1\n").expect("write");
+
+        let settings = load_app_settings();
+        assert!(!settings.centered_layout);
+    }
+
+    #[test]
+    fn test_save_and_load_app_settings_preserves_centered_layout() {
+        let _lock = env_lock();
+        let temp = TempDir::new().expect("temp dir");
+        let (_guard, _config_dir) = set_config_env(temp.path());
+
+        let settings = AppSettings {
+            centered_layout: true,
+            ..Default::default()
+        };
+        save_app_settings(&settings).expect("save");
+
+        let loaded = load_app_settings();
+        assert!(loaded.centered_layout);
+    }
+
+    #[test]
+    fn test_center_width_fractions_are_ordered() {
+        assert!(CenterWidth::Narrow.fraction() < CenterWidth::Medium.fraction());
+        assert!(CenterWidth::Medium.fraction() < CenterWidth::Wide.fraction());
+        assert_eq!(CenterWidth::Full.fraction(), 1.0);
+    }
+
+    #[test]
+    fn test_center_width_setting_roundtrip() {
+        for width in CenterWidth::ALL {
+            assert_eq!(CenterWidth::from_setting(width.as_setting()), width);
+        }
+        // Unknown values fall back to the default rather than erroring.
+        assert_eq!(CenterWidth::from_setting("enormous"), CenterWidth::Medium);
+    }
+
+    #[test]
+    fn test_parse_hex_color() {
+        assert_eq!(parse_hex_color("#1e1e1e"), Some([0x1e, 0x1e, 0x1e]));
+        assert_eq!(parse_hex_color("FAF9F5"), Some([0xfa, 0xf9, 0xf5]));
+        assert_eq!(parse_hex_color("  #0d1117 "), Some([0x0d, 0x11, 0x17]));
+        assert_eq!(parse_hex_color("auto"), None);
+        assert_eq!(parse_hex_color("#12345"), None);
+        assert_eq!(parse_hex_color("#gggggg"), None);
+        assert_eq!(parse_hex_color(""), None);
+    }
+
+    #[test]
+    fn test_format_hex_color_roundtrip() {
+        let rgb = [0x0d, 0x11, 0x17];
+        assert_eq!(format_hex_color(rgb), "#0d1117");
+        assert_eq!(parse_hex_color(&format_hex_color(rgb)), Some(rgb));
+    }
+
+    #[test]
+    fn test_save_and_load_preserves_center_width_and_background() {
+        let _lock = env_lock();
+        let temp = TempDir::new().expect("temp dir");
+        let (_guard, _config_dir) = set_config_env(temp.path());
+
+        let settings = AppSettings {
+            center_width: CenterWidth::Wide,
+            background_override: Some([0x20, 0x21, 0x24]),
+            ..Default::default()
+        };
+        save_app_settings(&settings).expect("save");
+
+        let loaded = load_app_settings();
+        assert_eq!(loaded.center_width, CenterWidth::Wide);
+        assert_eq!(loaded.background_override, Some([0x20, 0x21, 0x24]));
+    }
+
+    #[test]
+    fn test_background_auto_loads_as_no_override() {
+        let _lock = env_lock();
+        let temp = TempDir::new().expect("temp dir");
+        let (_guard, config_dir) = set_config_env(temp.path());
+
+        fs::create_dir_all(&config_dir).expect("create config dir");
+        fs::write(config_dir.join("settings.txt"), "background=auto\n").expect("write");
+
+        assert_eq!(load_app_settings().background_override, None);
+    }
+
+    #[test]
+    fn test_legacy_claude_and_github_setting_names_still_parse() {
+        // Written by the build that shipped light-only Claude/GitHub themes.
+        assert_eq!(Theme::from_setting("claude"), Some(Theme::ClaudeLight));
+        assert_eq!(Theme::from_setting("github"), Some(Theme::GitHubLight));
+        assert_eq!(Theme::from_setting("claude-dark"), Some(Theme::ClaudeDark));
+        assert_eq!(Theme::from_setting("github-dark"), Some(Theme::GitHubDark));
+    }
+
+    #[test]
+    fn test_theme_is_dark() {
+        assert!(Theme::Dark.is_dark());
+        assert!(Theme::Frappe.is_dark());
+        assert!(Theme::Macchiato.is_dark());
+        assert!(Theme::Mocha.is_dark());
+        assert!(!Theme::Light.is_dark());
+        assert!(!Theme::Latte.is_dark());
+    }
+
+    #[test]
+    fn test_theme_from_dark_mode() {
+        assert_eq!(Theme::from_dark_mode(true), Theme::Dark);
+        assert_eq!(Theme::from_dark_mode(false), Theme::Light);
+    }
+
+    #[test]
+    fn test_theme_setting_roundtrip() {
+        for theme in Theme::ALL {
+            let encoded = theme.as_setting();
+            assert_eq!(
+                Theme::from_setting(encoded),
+                Some(theme),
+                "theme {theme:?} did not survive a settings roundtrip"
+            );
+        }
+    }
+
+    #[test]
+    fn test_theme_from_setting_is_case_and_space_insensitive() {
+        assert_eq!(Theme::from_setting("  MOCHA "), Some(Theme::Mocha));
+        assert_eq!(Theme::from_setting("Latte"), Some(Theme::Latte));
+    }
+
+    #[test]
+    fn test_theme_from_setting_unknown_is_none() {
+        // None is what makes the caller fall back to the legacy dark_mode bool.
+        assert_eq!(Theme::from_setting("solarized"), None);
+        assert_eq!(Theme::from_setting(""), None);
+    }
+
+    #[test]
+    fn test_theme_next_visits_every_theme_and_wraps() {
+        let start = Theme::ALL[0];
+        let mut current = start;
+        let mut seen = Vec::new();
+        for _ in 0..Theme::ALL.len() {
+            seen.push(current);
+            current = current.next();
+        }
+        assert_eq!(current, start, "next must wrap back to the first theme");
+        for theme in Theme::ALL {
+            assert!(seen.contains(&theme), "{theme:?} is unreachable by cycling");
+        }
+    }
+
+    #[test]
+    fn test_theme_next_reaches_more_than_dark_and_light() {
+        // The bug this replaced: the status bar button could only ever show two themes.
+        let after_light = Theme::Light.next();
+        assert_ne!(after_light, Theme::Dark);
+        assert_ne!(after_light, Theme::Light);
+    }
+
+    #[test]
+    fn test_theme_labels_are_unique() {
+        let mut labels: Vec<&str> = Theme::ALL.iter().map(|t| t.label()).collect();
+        labels.sort_unstable();
+        let count = labels.len();
+        labels.dedup();
+        assert_eq!(labels.len(), count, "two themes share a menu label");
+    }
+
+    #[test]
+    fn test_set_theme_syncs_dark_mode() {
+        let mut settings = AppSettings::default();
+
+        settings.set_theme(Theme::Latte);
+        assert_eq!(settings.theme, Theme::Latte);
+        assert!(!settings.dark_mode);
+
+        settings.set_theme(Theme::Mocha);
+        assert_eq!(settings.theme, Theme::Mocha);
+        assert!(settings.dark_mode);
+    }
+
+    #[test]
+    fn test_load_app_settings_theme_key_wins_over_dark_mode() {
+        let _lock = env_lock();
+        let temp = TempDir::new().expect("temp dir");
+        let (_guard, config_dir) = set_config_env(temp.path());
+
+        fs::create_dir_all(&config_dir).expect("create config dir");
+        let settings_path = config_dir.join("settings.txt");
+        // dark_mode says light, theme says a dark flavor: the theme is authoritative.
+        fs::write(&settings_path, "dark_mode=0\ntheme=mocha\n").expect("write");
+
+        let settings = load_app_settings();
+        assert_eq!(settings.theme, Theme::Mocha);
+        assert!(settings.dark_mode);
+    }
+
+    #[test]
+    fn test_load_app_settings_legacy_dark_mode_promotes_to_theme() {
+        let _lock = env_lock();
+        let temp = TempDir::new().expect("temp dir");
+        let (_guard, config_dir) = set_config_env(temp.path());
+
+        fs::create_dir_all(&config_dir).expect("create config dir");
+        let settings_path = config_dir.join("settings.txt");
+        // A settings file written before themes existed.
+        fs::write(&settings_path, "allow_remote_images=0\ndark_mode=0\n").expect("write");
+
+        let settings = load_app_settings();
+        assert_eq!(settings.theme, Theme::Light);
+        assert!(!settings.dark_mode);
+    }
+
+    #[test]
+    fn test_load_app_settings_unknown_theme_falls_back_to_dark_mode() {
+        let _lock = env_lock();
+        let temp = TempDir::new().expect("temp dir");
+        let (_guard, config_dir) = set_config_env(temp.path());
+
+        fs::create_dir_all(&config_dir).expect("create config dir");
+        let settings_path = config_dir.join("settings.txt");
+        fs::write(&settings_path, "dark_mode=1\ntheme=not_a_theme\n").expect("write");
+
+        let settings = load_app_settings();
+        assert_eq!(settings.theme, Theme::Dark);
+        assert!(settings.dark_mode);
+    }
+
+    #[test]
+    fn test_save_and_load_app_settings_preserves_theme() {
+        let _lock = env_lock();
+        let temp = TempDir::new().expect("temp dir");
+        let (_guard, _config_dir) = set_config_env(temp.path());
+
+        let mut settings = AppSettings::default();
+        settings.set_theme(Theme::Macchiato);
+        save_app_settings(&settings).expect("save");
+
+        let loaded = load_app_settings();
+        assert_eq!(loaded.theme, Theme::Macchiato);
+        assert!(loaded.dark_mode);
     }
 
     #[test]
@@ -1147,6 +1754,10 @@ mod tests {
         let settings = AppSettings {
             allow_remote_images: false,
             dark_mode: true,
+            theme: Theme::Dark,
+            centered_layout: false,
+            center_width: CenterWidth::Medium,
+            background_override: None,
             mermaid_theme: MermaidTheme::Auto,
         };
         save_app_settings(&settings).expect("save");
@@ -1165,6 +1776,10 @@ mod tests {
         let settings = AppSettings {
             allow_remote_images: true,
             dark_mode: true,
+            theme: Theme::Dark,
+            centered_layout: false,
+            center_width: CenterWidth::Medium,
+            background_override: None,
             mermaid_theme: MermaidTheme::Auto,
         };
         save_app_settings(&settings).expect("save");
@@ -1195,6 +1810,10 @@ mod tests {
         let settings = AppSettings {
             allow_remote_images: true,
             dark_mode: true,
+            theme: Theme::Dark,
+            centered_layout: false,
+            center_width: CenterWidth::Medium,
+            background_override: None,
             mermaid_theme: MermaidTheme::Auto,
         };
         // Should succeed but do nothing
@@ -1212,6 +1831,10 @@ mod tests {
         let settings = AppSettings {
             allow_remote_images: true,
             dark_mode: false,
+            theme: Theme::Light,
+            centered_layout: false,
+            center_width: CenterWidth::Medium,
+            background_override: None,
             mermaid_theme: MermaidTheme::Neutral,
         };
 
@@ -1380,6 +2003,10 @@ mod tests {
         let settings = AppSettings {
             allow_remote_images: false,
             dark_mode: true,
+            theme: Theme::Dark,
+            centered_layout: false,
+            center_width: CenterWidth::Medium,
+            background_override: None,
             mermaid_theme: MermaidTheme::Auto,
         };
         save_app_settings(&settings).expect("save");
@@ -1396,6 +2023,10 @@ mod tests {
         let settings = AppSettings {
             allow_remote_images: false,
             dark_mode: false,
+            theme: Theme::Light,
+            centered_layout: false,
+            center_width: CenterWidth::Medium,
+            background_override: None,
             mermaid_theme: MermaidTheme::Auto,
         };
         save_app_settings(&settings).expect("save");
@@ -1584,6 +2215,10 @@ mod tests {
         let settings = AppSettings {
             allow_remote_images: false,
             dark_mode: true,
+            theme: Theme::Dark,
+            centered_layout: false,
+            center_width: CenterWidth::Medium,
+            background_override: None,
             mermaid_theme: MermaidTheme::Forest,
         };
         save_app_settings(&settings).expect("save");

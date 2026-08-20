@@ -6,7 +6,7 @@ edition = "2021"
 
 [package]
 name = "mdmdview"
-version = "1.16.0"
+version = "1.17.0"
 edition.workspace = true
 description = "A markdown viewer for Windows"
 authors = ["0x4D44 <martingdavidson@gmail.com>"]
@@ -26,6 +26,9 @@ path = "src/bin/full_test.rs"
 eframe = { version = "0.27", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
 egui = "0.27"
 egui_extras = "0.27"
+# Catppuccin theme palettes. default-features off because the crate defaults to egui26;
+# the egui27 feature must match the egui version above.
+catppuccin-egui = { version = "5.7", default-features = false, features = ["egui27"] }
 pulldown-cmark = "0.9"
 syntect = "5.2"
 webbrowser = "0.8"

@@ -285,6 +285,64 @@ mdmdview supports all CommonMark elements with professional formatting:
 
 ## 🔧 Configuration
 
+### Theme
+
+Select the application theme via **View > Theme**:
+- **Dark** (default on a dark OS) - true-black background for maximum contrast
+- **Light** (default on a light OS) - egui's light visuals
+- **Claude Light** - warm paper background with a coral accent
+- **Claude Dark** - warm near-black, same coral accent
+- **GitHub Light** - GitHub's light markdown colors
+- **GitHub Dark** - GitHub's dark markdown colors
+- **Catppuccin Latte** - light pastel
+- **Catppuccin Frappé** - soft dark
+- **Catppuccin Macchiato** - medium dark
+- **Catppuccin Mocha** - darkest
+
+The theme drives the UI chrome, markdown colors and the syntax-highlighting theme used
+for code blocks. It persists across sessions. The status bar button steps through the list
+in order, wrapping at the end; the menu jumps straight to one.
+
+### Background
+
+**View > Background** replaces just the page background color, leaving the theme's link,
+code and border colors alone. Pick a preset (Theme default, Soft dark, Warm dark, Slate,
+Paper, White) or any color from the picker. Persists across sessions.
+
+If the chosen background would drop the body text below a 4.5:1 contrast ratio — a light
+background under a dark theme, for instance — the text color is replaced with a readable
+one rather than left invisible.
+
+Useful when a theme is right except for its background — the built-in Dark theme uses true
+black, which is harsh on some monitors.
+
+### Center Document
+
+**View > Center Document** narrows the rendered document to a share of the window width,
+centers that column, and centers paragraph and header text line by line inside it.
+
+**View > Center Width** sets that share: Narrow (45%), Medium (60%), Wide (80%) or Full
+(100%). It is a fraction rather than a fixed width so the margins hold at any window size,
+resolution or DPI scaling.
+
+Code blocks, tables and blockquotes are centered as boxes, sized to their own content, with
+the text inside them still left-aligned — centering code line by line would destroy its
+indentation. Mermaid, Pikchr and D2 diagrams are centered too, as are paragraphs containing
+emoji.
+
+Off by default. Applies to the rendered view only, not Raw view. Three things stay
+left-aligned by design:
+
+- **Lists**, including tables of contents — a list's shape is carried by its markers and
+  indentation, and centering the box leaves every entry floating away from the left edge
+  the eye scans down.
+- **Horizontal rules**, which are meant to span.
+- **Paragraphs containing an inline image**, such as a badge row, whose width is not known
+  until the image has loaded.
+
+Block centering is top-level only. Blocks nested inside a quote or a list item keep their
+container's alignment rather than being centered again inside it.
+
 ### Mermaid Theme
 
 Select the Mermaid diagram theme via **View > Mermaid Theme**:

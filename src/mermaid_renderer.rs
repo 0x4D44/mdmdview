@@ -771,10 +771,10 @@ impl MermaidRenderer {
             let _ = ui_scale;
             let _ = theme;
             egui::Frame::none()
-                .fill(ThemeColors::current(ui.visuals().dark_mode).box_bg)
+                .fill(ThemeColors::from_ui(ui).box_bg)
                 .stroke(Stroke::new(
-                    1.0,
-                    ThemeColors::current(ui.visuals().dark_mode).box_border,
+                    1.0_f32,
+                    ThemeColors::from_ui(ui).box_border,
                 ))
                 .inner_margin(8.0)
                 .show(ui, |ui| {
@@ -782,7 +782,7 @@ impl MermaidRenderer {
                         RichText::new(
                             "Mermaid rendering requires the mermaid-embedded feature. Build with default features to enable.",
                         )
-                        .color(ThemeColors::current(ui.visuals().dark_mode).box_title)
+                        .color(ThemeColors::from_ui(ui).box_title)
                         .family(egui::FontFamily::Monospace)
                         .size(code_font_size),
                     );
@@ -791,7 +791,7 @@ impl MermaidRenderer {
                         RichText::new(code)
                             .family(egui::FontFamily::Monospace)
                             .size(code_font_size)
-                            .color(ThemeColors::current(ui.visuals().dark_mode).box_body),
+                            .color(ThemeColors::from_ui(ui).box_body),
                     );
                 });
             return true;
@@ -801,10 +801,10 @@ impl MermaidRenderer {
         {
             if mermaid_js_empty() {
                 egui::Frame::none()
-                    .fill(ThemeColors::current(ui.visuals().dark_mode).box_bg)
+                    .fill(ThemeColors::from_ui(ui).box_bg)
                     .stroke(Stroke::new(
-                        1.0,
-                        ThemeColors::current(ui.visuals().dark_mode).box_border,
+                        1.0_f32,
+                        ThemeColors::from_ui(ui).box_border,
                     ))
                     .inner_margin(8.0)
                     .show(ui, |ui| {
@@ -812,7 +812,7 @@ impl MermaidRenderer {
                             RichText::new(
                                 "Mermaid rendering is unavailable (embedded JS missing).",
                             )
-                            .color(ThemeColors::current(ui.visuals().dark_mode).box_title)
+                            .color(ThemeColors::from_ui(ui).box_title)
                             .family(egui::FontFamily::Monospace)
                             .size(code_font_size),
                         );
@@ -821,7 +821,7 @@ impl MermaidRenderer {
                             RichText::new(code)
                                 .family(egui::FontFamily::Monospace)
                                 .size(code_font_size)
-                                .color(ThemeColors::current(ui.visuals().dark_mode).box_body),
+                                .color(ThemeColors::from_ui(ui).box_body),
                         );
                     });
                 return true;
@@ -877,16 +877,16 @@ impl MermaidRenderer {
             let texture_error = self.mermaid_texture_errors.borrow_mut().get(&texture_key);
             if let Some(err) = svg_error.or(texture_error) {
                 egui::Frame::none()
-                    .fill(ThemeColors::current(ui.visuals().dark_mode).box_bg)
+                    .fill(ThemeColors::from_ui(ui).box_bg)
                     .stroke(Stroke::new(
-                        1.0,
-                        ThemeColors::current(ui.visuals().dark_mode).box_border,
+                        1.0_f32,
+                        ThemeColors::from_ui(ui).box_border,
                     ))
                     .inner_margin(8.0)
                     .show(ui, |ui| {
                         ui.label(
                             RichText::new("Mermaid render failed; showing source.")
-                                .color(ThemeColors::current(ui.visuals().dark_mode).box_title),
+                                .color(ThemeColors::from_ui(ui).box_title),
                         );
                         ui.label(
                             RichText::new(format!(
@@ -897,14 +897,14 @@ impl MermaidRenderer {
                             ))
                             .family(egui::FontFamily::Monospace)
                             .size(code_font_size)
-                            .color(ThemeColors::current(ui.visuals().dark_mode).box_body),
+                            .color(ThemeColors::from_ui(ui).box_body),
                         );
                         ui.add_space(6.0);
                         ui.label(
                             RichText::new(code)
                                 .family(egui::FontFamily::Monospace)
                                 .size(code_font_size)
-                                .color(ThemeColors::current(ui.visuals().dark_mode).box_body),
+                                .color(ThemeColors::from_ui(ui).box_body),
                         );
                     });
                 return true;
@@ -978,10 +978,10 @@ impl MermaidRenderer {
                             // No stale texture available — show placeholder
                             self.mermaid_frame_pending.set(true);
                             egui::Frame::none()
-                                .fill(ThemeColors::current(ui.visuals().dark_mode).box_bg)
+                                .fill(ThemeColors::from_ui(ui).box_bg)
                                 .stroke(Stroke::new(
-                                    1.0,
-                                    ThemeColors::current(ui.visuals().dark_mode).box_border,
+                                    1.0_f32,
+                                    ThemeColors::from_ui(ui).box_border,
                                 ))
                                 .inner_margin(8.0)
                                 .show(ui, |ui| {
@@ -1062,17 +1062,17 @@ impl MermaidRenderer {
                             .borrow_mut()
                             .insert(svg_key, "Mermaid worker pool unavailable".to_string());
                         egui::Frame::none()
-                            .fill(ThemeColors::current(ui.visuals().dark_mode).box_bg)
+                            .fill(ThemeColors::from_ui(ui).box_bg)
                             .stroke(Stroke::new(
-                                1.0,
-                                ThemeColors::current(ui.visuals().dark_mode).box_border,
+                                1.0_f32,
+                                ThemeColors::from_ui(ui).box_border,
                             ))
                             .inner_margin(8.0)
                             .show(ui, |ui| {
                                 ui.label(
                                     RichText::new("Mermaid worker pool unavailable.")
                                         .color(
-                                            ThemeColors::current(ui.visuals().dark_mode).box_title,
+                                            ThemeColors::from_ui(ui).box_title,
                                         )
                                         .family(egui::FontFamily::Monospace)
                                         .size(code_font_size),
@@ -1083,7 +1083,7 @@ impl MermaidRenderer {
                                         .family(egui::FontFamily::Monospace)
                                         .size(code_font_size)
                                         .color(
-                                            ThemeColors::current(ui.visuals().dark_mode).box_body,
+                                            ThemeColors::from_ui(ui).box_body,
                                         ),
                                 );
                             });
@@ -1095,10 +1095,10 @@ impl MermaidRenderer {
             let inflight = self.mermaid_pending.borrow().len();
             self.mermaid_frame_pending.set(true);
             egui::Frame::none()
-                .fill(ThemeColors::current(ui.visuals().dark_mode).box_bg)
+                .fill(ThemeColors::from_ui(ui).box_bg)
                 .stroke(Stroke::new(
-                    1.0,
-                    ThemeColors::current(ui.visuals().dark_mode).box_border,
+                    1.0_f32,
+                    ThemeColors::from_ui(ui).box_border,
                 ))
                 .inner_margin(8.0)
                 .show(ui, |ui| {
@@ -1112,7 +1112,7 @@ impl MermaidRenderer {
                                 inflight,
                                 Self::MAX_MERMAID_JOBS
                             ))
-                            .color(ThemeColors::current(ui.visuals().dark_mode).box_title)
+                            .color(ThemeColors::from_ui(ui).box_title)
                             .family(egui::FontFamily::Monospace)
                             .size(code_font_size),
                         );
